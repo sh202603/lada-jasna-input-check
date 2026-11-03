@@ -45,7 +45,9 @@
 #     0.10.0: 字幕・チャプター・添付・データ等を出力へコピーするようになった (コピー不能なものは
 #             警告のみでスキップ)。2 本目以降の映像は未処理のままコピーされる。PTS/DTS の無い音声
 #             パケットは破棄されずそのまま mux される
-#     0.11.1: start_pts 欠落を 0 として扱うようになり、GUI プレビューの TypeError が解消。
+#     0.11.1: start_pts 欠落を 0 として扱うようになり、GUI プレビューの TypeError が解消
+#     0.12.1: --segments は field_order がインターレースでも、サンプリングした実フレームが
+#             プログレッシブなら通す。start_pts より前の非表示フレーム (途中 GOP カット) は捨てる。
 #             既定の判定基準はこのバージョン
 #     共通    : 未知の color_space タグは黙って BT.709 に読み替えられる (例外にはならず色がずれる)。
 #             duration がストリームにもコンテナにも無いとメタデータ読み取りで KeyError
@@ -63,8 +65,8 @@ param(
 
   # 判定基準とする jasna のバージョン。0.8.1 でメディア層が PyAV に移行し制約が大きく変わった。
   # -Target が jasna / both のときのみ意味を持つ
-  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1")]
-  [string]$JasnaVersion = "0.11.1",
+  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1")]
+  [string]$JasnaVersion = "0.12.1",
 
   # jasna の --segments (スマートレンダリング) 使用を前提に厳格な追加チェックを行う (0.8.1 以降)
   [switch]$Segments,
@@ -92,7 +94,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ツールのバージョン。リリースごとに更新する (README.md / README.en.md のバージョン行も同時に更新すること)
-$ToolVersion = "1.5.0"
+$ToolVersion = "1.6.0"
 
 # -Version: ffprobe/ffmpeg の検出より前に処理する (ツール未導入でも表示できるように)
 if ($Version) {
@@ -154,6 +156,8 @@ $Strings = @{
     seg_codec              = '--segments (スマートレンダリング) はコーデック {0} に非対応 — 対応は {1}'
     seg_pixfmt             = '--segments は pix_fmt {0} に非対応 — 対応は {1}'
     seg_field_order        = '--segments はプログレッシブ素材のみ対応 (field_order={0})'
+    seg_field_order_sampled = '--segments はプログレッシブ素材のみ対応 (field_order={0})。0/25/50/75% 地点の実フレームにもインターレースがあります'
+    seg_field_order_nosample = '--segments はプログレッシブ素材のみ対応 (field_order={0})。実フレームを読み取れず jasna と同じ再判定ができないため、フラグのみで判定しています'
     seg_h264_10bit         = '10bit の H.264 は --segments 非対応'
     seg_h264_profile       = 'H.264 の profile {0} は --segments 非対応 — 対応は {1}'
     seg_vfr                = '--segments は CFR 必須。r_frame_rate と avg_frame_rate が {0:0.###}% ずれています (許容 0.1%)'
@@ -332,6 +336,8 @@ $Strings = @{
     seg_codec              = '--segments (smart rendering) does not support codec {0} — supported: {1}'
     seg_pixfmt             = '--segments does not support pix_fmt {0} — supported: {1}'
     seg_field_order        = '--segments supports progressive sources only (field_order={0})'
+    seg_field_order_sampled = '--segments supports progressive sources only (field_order={0}). Frames sampled at 0/25/50/75% are interlaced as well'
+    seg_field_order_nosample = '--segments supports progressive sources only (field_order={0}). The frames could not be read to re-check them the way jasna does, so this verdict is based on the flag alone'
     seg_h264_10bit         = '10-bit H.264 is not supported by --segments'
     seg_h264_profile       = 'H.264 profile {0} is not supported by --segments — supported: {1}'
     seg_vfr                = '--segments requires CFR. r_frame_rate and avg_frame_rate differ by {0:0.###}% (tolerance 0.1%)'
@@ -544,6 +550,10 @@ $JasnaSpecs = @{
     MultiVideoKey = "jasna_multi_video"
     # PTS/DTS の両方が無い音声パケットは破棄される
     AudioNoTsKey  = "jasna_audio_no_ts"
+    # --segments の field_order ゲートで実フレームをサンプリングして再判定するか (0.12.1 以降)
+    SegSampleFieldOrder = $false
+    # start_pts より前のフレーム (途中 GOP カットの非表示の先頭) を全バックエンドで捨てるか (0.12.1 以降)
+    DropsLeadIn   = $false
   }
   "0.8.1" = @{
     HwCodecs      = @("h264", "hevc", "vp9", "av1")
@@ -563,6 +573,8 @@ $JasnaSpecs = @{
     KeepsExtraStreams = $false
     MultiVideoKey = "jasna_multi_video"
     AudioNoTsKey  = "jasna_audio_no_ts"
+    SegSampleFieldOrder = $false
+    DropsLeadIn   = $false
   }
 }
 # 0.9.1: 入力に関わる仕様は 0.8.1 と同一のため同じテーブルを共有する (v0.8.1..v0.9.1 のソース比較による)。
@@ -587,6 +599,14 @@ $JasnaSpecs["0.10.0"].AudioNoTsKey  = "jasna_audio_no_ts_muxed"
 # 欠落しても常に int になるため GUI プレビューの TypeError は起きない (5dc8dc0)。それ以外は 0.10.0 と同一
 $JasnaSpecs["0.11.1"] = $JasnaSpecs["0.10.0"].Clone()
 $JasnaSpecs["0.11.1"].StartPtsTypeError = $false
+# 0.12.1: 入力の可否は 0.11.1 と同一。変わったのは次の 2 点のみ
+#   - splice.py の validate_smart_render: field_order がインターレースでも、0/25/50/75% 地点で
+#     各 8 フレームをデコードして interlaced_frame が全て偽なら通す (_sampled_frames_are_progressive)
+#   - video_decoder.py の _shown_frames (05311c3e): pts < start_pts のフレームを全バックエンドで捨てる。
+#     start_pts が 0 以上なら負 PTS のフレームは途中 GOP カットの非表示の先頭で、表示されるフレームは欠けない
+$JasnaSpecs["0.12.1"] = $JasnaSpecs["0.11.1"].Clone()
+$JasnaSpecs["0.12.1"].SegSampleFieldOrder = $true
+$JasnaSpecs["0.12.1"].DropsLeadIn = $true
 $JasnaSpec = $JasnaSpecs[$JasnaVersion]
 
 # jasna 0.10.0 以降で出力コンテナが対応しないとスキップされうるビットマップ字幕
@@ -896,7 +916,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
 
   # --segments の厳格ゲート (opt-in。0.7.2 には --segments 自体が無いので不活性)
   if ($Segments -and $JasnaSpec.HasSegments) {
-    Test-JasnaSegments $r $File $codec $vStream.pix_fmt $fieldOrder $vProfile $bitDepth $fps $avgFps
+    Test-JasnaSegments $r $File $codec $vStream.pix_fmt $fieldOrder $vProfile $bitDepth $fps $avgFps $startTime $duration
   }
 
   # --- lada-ex: time_base ---
@@ -925,7 +945,14 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
     } else {
       Add-Finding $r "WARN" "lada" ((T 'neg_pts') -f $firstPts) "genpts"
     }
-    Add-JasnaFinding $r "WARN" (T $JasnaSpec.NegPtsKey) "genpts"
+    # jasna の start_pts は stream.start_time (= ffprobe の start_pts)、無ければ 0 (probe.py)。
+    # 0.12.1 以降はそれより前のフレームを捨てるため、start_pts が 0 以上なら負 PTS のフレームは
+    # すべて途中 GOP カットの非表示の先頭に当たり、表示されるフレームは欠けない
+    $jasnaStartPts = 0
+    if ($null -ne $startPts -and "$startPts" -ne "N/A") { $jasnaStartPts = [long]$startPts }
+    if (-not ($JasnaSpec.DropsLeadIn -and $jasnaStartPts -ge 0)) {
+      Add-JasnaFinding $r "WARN" (T $JasnaSpec.NegPtsKey) "genpts"
+    }
   }
   if ($null -ne $startTime -and $startTime -lt 0) {
     Add-Finding $r "WARN" "lada" ((T 'neg_start_time') -f $startTime) "genpts"
@@ -1085,9 +1112,11 @@ function Invoke-AudioPacketScan($Result, [string]$FilePath) {
 
 # --- jasna --segments (スマートレンダリング) の厳格ゲート (splice.py) ---
 # 通常経路よりも条件が厳しく、外れるとフル再エンコードに落ちるのではなく処理が拒否される。
-# 判定は抽出済みメタデータのみで行うため ffprobe の追加呼び出しは無い
+# 判定は抽出済みメタデータで行う。ffprobe を追加で呼ぶのは 0.12.1 以降で field_order が
+# インターレースのときの実フレームのサンプリングのみ
 function Test-JasnaSegments($Result, $File, [string]$Codec, [string]$PixFmt,
-                            [string]$FieldOrder, [string]$VProfile, [int]$BitDepth, $Fps, $AvgFps) {
+                            [string]$FieldOrder, [string]$VProfile, [int]$BitDepth, $Fps, $AvgFps,
+                            $StartTime, [double]$Duration) {
   if ($Codec -notin $SegSmartCodecs) {
     Add-JasnaFinding $Result "FAIL" ((T 'seg_codec') -f $Codec, ($SegSmartCodecs -join "/")) "jasna_reencode"
   }
@@ -1095,7 +1124,17 @@ function Test-JasnaSegments($Result, $File, [string]$Codec, [string]$PixFmt,
     Add-JasnaFinding $Result "FAIL" ((T 'seg_pixfmt') -f $PixFmt, ($SegPixFmts -join "/")) "pixfmt_420"
   }
   if ($FieldOrder -and $FieldOrder -notin $SegFieldOrders) {
-    Add-JasnaFinding $Result "FAIL" ((T 'seg_field_order') -f $FieldOrder) "interlace"
+    if (-not $JasnaSpec.SegSampleFieldOrder) {
+      Add-JasnaFinding $Result "FAIL" ((T 'seg_field_order') -f $FieldOrder) "interlace"
+    } else {
+      # コンテナのフラグだけがインターレースでも、実フレームがプログレッシブなら jasna は通す
+      $sampled = Test-SampledInterlace $File.FullName $StartTime $Duration
+      if ($null -eq $sampled) {
+        Add-JasnaFinding $Result "FAIL" ((T 'seg_field_order_nosample') -f $FieldOrder) "interlace"
+      } elseif ($sampled) {
+        Add-JasnaFinding $Result "FAIL" ((T 'seg_field_order_sampled') -f $FieldOrder) "interlace"
+      }
+    }
   }
   if ($Codec -eq "h264") {
     if ($BitDepth -gt 8) {
@@ -1116,6 +1155,21 @@ function Test-JasnaSegments($Result, $File, [string]$Codec, [string]$PixFmt,
   if ($File.Extension.ToLower() -notin $SegOutputExts) {
     Add-JasnaFinding $Result "WARN" ((T 'seg_ext') -f ($SegOutputExts -join "/"), $File.Extension)
   }
+}
+
+# jasna 0.12.1 の _sampled_frames_are_progressive (splice.py) の再現。開始位置 + duration の
+# 0/25/50/75% 地点へシーク (直前のキーフレームから) して各 8 パケット分をデコードし、
+# interlaced_frame が 1 のフレームがあれば $true、全てプログレッシブなら $false、取得失敗は $null
+function Test-SampledInterlace([string]$FilePath, $StartTime, [double]$Duration) {
+  $origin = if ($null -ne $StartTime) { [double]$StartTime } else { 0.0 }
+  $inv = [System.Globalization.CultureInfo]::InvariantCulture
+  $intervals = foreach ($fraction in @(0.0, 0.25, 0.5, 0.75)) {
+    [string]::Format($inv, "{0:0.######}%+#8", $origin + $Duration * $fraction)
+  }
+  $res = Invoke-FFprobeJson @("-select_streams", "v:0", "-show_frames", "-show_entries", "frame=interlaced_frame",
+                              "-read_intervals", ($intervals -join ","), $FilePath)
+  if (-not $res.Ok -or -not $res.Json.frames -or $res.Json.frames.Count -eq 0) { return $null }
+  return [bool]($res.Json.frames | Where-Object { [int]$_.interlaced_frame -eq 1 } | Select-Object -First 1)
 }
 
 # =====================================================================
