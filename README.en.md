@@ -2,7 +2,7 @@
 
 [日本語](README.md) | **English**
 
-Version: 1.6.0
+Version: 1.6.1
 
 A PowerShell tool that inspects videos before you feed them to [lada-ex](https://codeberg.org/comman/lada-ex) / [jasna](https://github.com/Kruk2/jasna).
 
@@ -313,6 +313,7 @@ jasna 0.8.1 replaced its media layer wholesale (python_vali/PyNvVideoCodec → *
 | Subtitle / data / attachment / chapter streams | WARN | WARN | WARN for some | WARN for some | WARN for some | Up to 0.9.1 they are lost in the output (only the first video stream plus audio are muxed). From 0.10.0 they are copied to the output, so only what may still be lost gets a WARN: data streams without a codec, attachments when the output is not mkv, and bitmap subtitles the output container does not support. The chapter text track in mp4 / mov is excluded because it carries over as chapters |
 | Multiple video streams | WARN | WARN | WARN | WARN | WARN | Only the first one is processed. Up to 0.9.1 the rest are missing from the output; from 0.10.0 they are copied to the output **unprocessed** (so the output contains video with the mosaic still in place) |
 | Audio packets without PTS/DTS | WARN | WARN | WARN | WARN | WARN | Up to 0.9.1 those packets are dropped. From 0.10.0 they are muxed with unset timestamps and placed at times the muxer guesses, so audio may drift out of sync (checked at `standard` and above) |
+| Video start time greater than 0 but within one frame (with audio) | — | WARN | WARN | WARN | WARN | jasna encodes the video at its original timestamps, but the mp4 muxer does not keep an initial delay shorter than one frame in the edit list, so only the video is pulled to 0 s and the copied audio starts that much later (up to 33 ms at 29.97 fps). Remuxing a B-frame mp4 to mkv with `-c copy` hits exactly this condition, because ffmpeg's default delays every stream by one frame to avoid the negative DTS of the first packet (since 1.6.1 this tool's repair commands add `-avoid_negative_ts disabled` to prevent it). 0.7.2 is not affected because it writes mkv via ffmpeg. Measured on 0.12.1 with hevc / h264: it occurs at 0.033 s and the offset is preserved from 0.034 s up |
 | Extension outside the folder-scan list | WARN | WARN | WARN | WARN | WARN | jasna's folder scan only covers `.mp4 .mkv .avi .mov .wmv .flv .webm`. Passing the file individually still works (detected only for folder input) |
 
 > A missing `duration` is not jasna-specific: lada-ex also aborts with a `KeyError`, so since 1.4.0 it is a common check (FAIL).
@@ -351,7 +352,7 @@ jasna spec version: 0.12.1
 
   --- Fixes ---
   [PTS problem] Regenerate PTS and remux to mkv (lossless, fast):
-    ffmpeg -fflags +genpts -i "..." -map 0 -map -0:d -c copy -avoid_negative_ts make_zero "..._fixed.mkv"
+    ffmpeg -fflags +genpts -i "..." -map 0 -map -0:d -c copy -avoid_negative_ts disabled "..._fixed.mkv"
 ```
 
 - The verdict is `NG` if there is any FAIL, `WARN` if WARN only, and `OK` if nothing.
@@ -365,8 +366,9 @@ jasna spec version: 0.12.1
 
 | Key | Target problem | What is presented | Quality loss |
 |---|---|---|---|
-| genpts | Missing/negative/duplicate PTS, backward DTS | Remux to mkv with `-fflags +genpts ... -c copy -avoid_negative_ts make_zero` | lossless |
+| genpts | Missing/negative/duplicate PTS, backward DTS | Remux to mkv with `-fflags +genpts ... -c copy -avoid_negative_ts disabled` | lossless |
 | remux | Container corruption, extension outside the folder-scan set, missing metadata | Remux to mkv with `-c copy` (with an `-err_detect ignore_err` note) | lossless |
+| zero_start | Video start time greater than 0 but within one frame (jasna) | Remux to mkv with `-c copy -avoid_negative_ts disabled`. If the video starts later than the container, the difference is shifted away with `-output_ts_offset` | lossless |
 | jasna_reencode | jasna-unsupported codec (0.7.2), codec unsupported by `--segments` | Re-encode with `hevc_nvenc`. Adds `-vf bwdif` automatically when interlacing is detected | re-encode |
 | reencode_speed | Codec outside lada-ex's NVDEC set, or outside the hardware-decode set of jasna 0.8.1 and later | Same as above, but notes that processing still works so the fix is **optional** | re-encode |
 | even_dims | Odd width or height | Crop to even dimensions with `crop=trunc(iw/2)*2:trunc(ih/2)*2` and re-encode (padding alternative noted) | re-encode |
@@ -385,8 +387,10 @@ Even if there are multiple problems with the same fix key, the command is presen
 The repair command output (and the ffmpeg commands written by `-FixScript`) is always `.mkv` (Matroska) regardless of the input extension, because using the same extension as the input sometimes does not constitute a repair / fails.
 
 - **The extension itself is a repair target**: when the extension is not picked up by the folder scan (e.g. `.flv`), emitting the same extension keeps it outside the scan. `.mkv` is picked up by both the lada-ex and jasna folder scans.
-- **mkv is the most lenient**: putting a stream rebuilt with `+genpts` / `-avoid_negative_ts make_zero` (for negative PTS, missing PTS, unusual time_base, etc.) back into mp4 tends to hit constraints and recur/fail, whereas mkv stores it cleanly.
+- **mkv is the most lenient**: putting a stream rebuilt with `+genpts` (for negative PTS, missing PTS, unusual time_base, etc.) back into mp4 tends to hit constraints and recur/fail, whereas mkv stores it cleanly.
 - **Codec-agnostic**: even containers that cannot properly hold HEVC (`.avi` / `.wmv` / `.vob`, etc.) fit into mkv reliably.
+
+Every repair command carries `-avoid_negative_ts disabled`. A B-frame mp4 has a negative DTS on its first packet. mkv does not store DTS, so the stream could go in as is, but ffmpeg's default (`auto`) delays every stream by one frame when writing mkv so that no DTS is negative. That delay turns into an audio offset in jasna's mp4 output (see "jasna-specific judgments"), so the shift is disabled. ffmpeg subtracts the container's start_time on output, so even negative-PTS sources do not end up with negative times. The only exception is AAC priming (the first ~21 ms, expressed by an edit list in the original mp4): the audio start time stays negative in the mkv, which means the same thing as in the original mp4 and does not affect playback or processing.
 
 Note that repair commands that copy all streams with `-map 0` also use `-map -0:d` to exclude data streams (e.g. mp4 `bin_data` chapter text). Matroska can only hold audio/video/subtitles, and including a data stream fails header generation with `Only audio, video, and subtitles are supported for Matroska`. `-map -0:d` is harmless on files with no data stream.
 

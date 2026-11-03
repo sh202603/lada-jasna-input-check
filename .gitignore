@@ -6,3 +6,9 @@ CLAUDE.md
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ローカルの手動テスト素材 (ffmpeg で生成した異常ファイル)
+tests/
+
+# 個人パスを含む引き継ぎメモ (公開しない)
+HANDOVER-*.md

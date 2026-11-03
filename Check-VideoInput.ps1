@@ -49,6 +49,9 @@
 #     0.12.1: --segments は field_order がインターレースでも、サンプリングした実フレームが
 #             プログレッシブなら通す。start_pts より前の非表示フレーム (途中 GOP カット) は捨てる。
 #             既定の判定基準はこのバージョン
+#     0.8.1+ : 映像の start_time が 0 より大きく 1 フレーム以内だと、mp4 出力で映像だけが 0 秒開始になり
+#             コピーされた音声がその分遅れる (movenc の edit list 計算による。B フレーム入り mp4 を
+#             ffmpeg 既定のまま mkv に remux すると全ストリームが 1 フレーム遅れてこの条件に当たる)
 #     共通    : 未知の color_space タグは黙って BT.709 に読み替えられる (例外にはならず色がずれる)。
 #             duration がストリームにもコンテナにも無いとメタデータ読み取りで KeyError
 
@@ -94,7 +97,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ツールのバージョン。リリースごとに更新する (README.md / README.en.md のバージョン行も同時に更新すること)
-$ToolVersion = "1.6.0"
+$ToolVersion = "1.6.1"
 
 # -Version: ffprobe/ffmpeg の検出より前に処理する (ツール未導入でも表示できるように)
 if ($Version) {
@@ -169,6 +172,7 @@ $Strings = @{
     neg_pts                = '負の開始 PTS (first_pts={0})。TorchCodec/NVDEC で同期破綻するため PyAV フォールバック (低速化)。さらに PyAV リーダーは PTS<0 のフレームを捨てるため、その区間は出力から欠ける (--torch-reader-mode lowlevel なら TorchCodec のまま処理)'
     neg_pts_jasna          = '負の PTS のフレームは jasna ではデコード時に黙って捨てられる (先頭欠け・AV ずれの原因)'
     neg_pts_jasna_kept     = 'jasna は負の PTS のフレームを破棄せず、先頭を 0 に平行移動する。ただし重複/非単調な PTS は +1 されるため微小な時刻ずれが残る'
+    jasna_short_start      = '映像の start_time が {0:0.###}s (1 フレーム以内)。jasna は映像を元の時刻のままエンコードするが、mp4 出力の muxer が 1 フレーム以内の初期遅延を edit list に残さないため映像だけが 0 秒開始になり、コピーされる音声が約 {1} ms 遅れる (B フレーム入り mp4 を mkv に remux したときに付く遅延が典型)'
     neg_start_time         = '負の start_time ({0:0.###}s)。TorchCodec→PyAV フォールバック (低速化)'
     pktscan_fail           = 'パケットスキャンを実行できませんでした'
     pktscan_missing_pts    = 'PTS の無いパケットが {0} / {1} 個。フレームの時刻が決められず AV 同期が破綻する'
@@ -183,71 +187,75 @@ $Strings = @{
     # --- 修復コマンド ---
     fix_genpts = @'
 [PTS 異常] PTS を再生成して mkv に remux (無劣化・高速):
-  ffmpeg -fflags +genpts -i "{0}" -map 0 -map -0:d -c copy -avoid_negative_ts make_zero "{1}_fixed.mkv"
+  ffmpeg -fflags +genpts -i "{0}" -map 0 -map -0:d -c copy -avoid_negative_ts disabled "{1}_fixed.mkv"
+'@
+    fix_zero_start = @'
+[映像の開始遅延] 開始時刻を 0 に揃えて mkv に remux (無劣化・高速):
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -avoid_negative_ts disabled{2} "{1}_zerostart.mkv"
 '@
     fix_remux = @'
 [コンテナ問題] mkv に remux (無劣化・高速)。コンテナ破損ならこれで直ることが多い:
-  ffmpeg -i "{0}" -map 0 -map -0:d -c copy "{1}_remux.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -avoid_negative_ts disabled "{1}_remux.mkv"
   ※ ffprobe 自体が失敗する場合は -err_detect ignore_err を -i の前に追加
 '@
     fix_jasna_reencode = @'
 [jasna 非対応コーデック] HEVC (NVENC) に再エンコード:
-  ffmpeg -i "{0}" -map 0 -map -0:d{2} -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_hevc.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d{2} -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_hevc.mkv"
   ※ DVD ソース (mpeg2) でインターレースの場合は -vf bwdif を必ず付ける
 '@
     fix_reencode_speed = @'
 [ハードウェアデコード対象外] 処理自体は通るため対処は任意。速度を優先するなら HEVC (NVENC) に再エンコード:
-  ffmpeg -i "{0}" -map 0 -map -0:d{2} -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_hevc.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d{2} -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_hevc.mkv"
   ※ 再エンコードは画質劣化を伴う。1 回しか処理しないなら低速のまま通す方が有利なことも多い
 '@
     fix_color_convert = @'
 [HDR 素材] トーンマップして BT.709 (SDR) へ変換 (再エンコード):
-  ffmpeg -i "{0}" -vf "zscale=t=linear:npl=100,tonemap=hable,zscale=t=bt709:m=bt709:r=tv,format=yuv420p" -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_bt709.mkv"
+  ffmpeg -i "{0}" -vf "zscale=t=linear:npl=100,tonemap=hable,zscale=t=bt709:m=bt709:r=tv,format=yuv420p" -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_bt709.mkv"
   ※ HDR でない SDR 素材 (例: smpte240m) なら zscale 部分を -vf "colorspace=bt709,format=yuv420p" に置換
 '@
     fix_color_tag_meta = @'
 [色空間タグ欠落] 実際の色が BT.709 なら、メタデータを書き込むだけで直る (無劣化):
-  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1 "{1}_tagged.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1 -avoid_negative_ts disabled "{1}_tagged.mkv"
   ※ SD (DVD) 素材で実際の色が BT.601 なら colour_primaries=5:transfer_characteristics=6:matrix_coefficients=5
 '@
     fix_color_tag_reencode = @'
 [色空間タグ欠落] {2} はビットストリームへのタグ書き込み不可。
   jasna の自動推定 (HD→BT.709 / SD→BT.601) で色が正しければ対処不要。
   色がずれる場合のみ再エンコードでタグ付け:
-  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy "{1}_tagged.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -avoid_negative_ts disabled "{1}_tagged.mkv"
 '@
     fix_range_tag_meta = @'
 [色レンジ不明] 通常の動画は limited (TV) レンジ。タグを付けて remux (無劣化):
-  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=video_full_range_flag=0 "{1}_range.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=video_full_range_flag=0 -avoid_negative_ts disabled "{1}_range.mkv"
   ※ pix_fmt が yuvj* (フルレンジ) なら video_full_range_flag=1 にする
 '@
     fix_range_tag_reencode = @'
 [色レンジ不明] {2} は無劣化でのレンジタグ書き込み不可。
   lada-ex は PyAV フォールバックで処理自体は可能 (低速化のみ)。気になる場合は再エンコード:
-  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -color_range tv -c:a copy "{1}_range.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -color_range tv -c:a copy -avoid_negative_ts disabled "{1}_range.mkv"
 '@
     fix_vfr = @'
 [VFR / PTS ギャップ] remux では直らない。確実に直すには CFR 化の再エンコード:
-  ffmpeg -i "{0}" -fps_mode cfr -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_cfr.mkv"
+  ffmpeg -i "{0}" -fps_mode cfr -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_cfr.mkv"
   ※ 画質劣化を伴うので、まず無加工のまま処理して AV ずれが出た場合のみ実施を推奨
 '@
     fix_interlace = @'
 [インターレース] デインターレースして再エンコード:
-  ffmpeg -i "{0}" -vf bwdif -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_deint.mkv"
+  ffmpeg -i "{0}" -vf bwdif -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_deint.mkv"
 '@
     fix_reencode_broken = @'
 [ビットストリーム破損] 壊れた部分を読み飛ばしつつ再エンコードで作り直す:
-  ffmpeg -err_detect ignore_err -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -c:a aac "{1}_repaired.mkv"
+  ffmpeg -err_detect ignore_err -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -c:a aac -avoid_negative_ts disabled "{1}_repaired.mkv"
   ※ 破損箇所のフレームは欠落/乱れる。元データの再入手が可能ならそちらを推奨
 '@
     fix_even_dims = @'
 [奇数解像度] 偶数に切り詰めて再エンコード:
-  ffmpeg -i "{0}" -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_even.mkv"
+  ffmpeg -i "{0}" -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_even.mkv"
   ※ 端が 1px 削られる。削りたくない場合は -vf "pad=ceil(iw/2)*2:ceil(ih/2)*2" でパディングする
 '@
     fix_pixfmt_420 = @'
 [クロマ / ビット深度] 8bit 4:2:0 に変換して再エンコード:
-  ffmpeg -i "{0}" -vf format=yuv420p -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_420.mkv"
+  ffmpeg -i "{0}" -vf format=yuv420p -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_420.mkv"
 '@
 
     # --- 判定ラベル ---
@@ -349,6 +357,7 @@ $Strings = @{
     neg_pts                = 'Negative start PTS (first_pts={0}). Sync breaks on TorchCodec/NVDEC, so it falls back to PyAV (slower). The PyAV reader also drops frames with PTS<0, so that span is missing from the output (with --torch-reader-mode lowlevel it stays on TorchCodec)'
     neg_pts_jasna          = 'Frames with negative PTS are silently dropped by jasna during decoding (causes missing head / AV desync)'
     neg_pts_jasna_kept     = 'jasna does not drop negative-PTS frames; it shifts the origin to 0. Duplicate/non-monotonic PTS values are bumped by +1, leaving small timing shifts'
+    jasna_short_start      = 'Video start_time is {0:0.###}s (within one frame). jasna encodes the video at its original timestamps, but the mp4 muxer does not keep an initial delay shorter than one frame in the edit list, so only the video is pulled to 0s and the copied audio starts about {1} ms late (typical of a B-frame mp4 remuxed to mkv)'
     neg_start_time         = 'Negative start_time ({0:0.###}s). TorchCodec→PyAV fallback (slower)'
     pktscan_fail           = 'Could not run the packet scan'
     pktscan_missing_pts    = '{0} of {1} packets have no PTS. Frame times cannot be determined and AV sync breaks'
@@ -363,71 +372,75 @@ $Strings = @{
     # --- fix commands ---
     fix_genpts = @'
 [PTS problem] Regenerate PTS and remux to mkv (lossless, fast):
-  ffmpeg -fflags +genpts -i "{0}" -map 0 -map -0:d -c copy -avoid_negative_ts make_zero "{1}_fixed.mkv"
+  ffmpeg -fflags +genpts -i "{0}" -map 0 -map -0:d -c copy -avoid_negative_ts disabled "{1}_fixed.mkv"
+'@
+    fix_zero_start = @'
+[Video start delay] Realign the start to 0 and remux to mkv (lossless, fast):
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -avoid_negative_ts disabled{2} "{1}_zerostart.mkv"
 '@
     fix_remux = @'
 [Container problem] Remux to mkv (lossless, fast). Often fixes container corruption:
-  ffmpeg -i "{0}" -map 0 -map -0:d -c copy "{1}_remux.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -avoid_negative_ts disabled "{1}_remux.mkv"
   Note: if ffprobe itself fails, add -err_detect ignore_err before -i
 '@
     fix_jasna_reencode = @'
 [jasna-unsupported codec] Re-encode to HEVC (NVENC):
-  ffmpeg -i "{0}" -map 0 -map -0:d{2} -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_hevc.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d{2} -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_hevc.mkv"
   Note: for interlaced DVD sources (mpeg2), always add -vf bwdif
 '@
     fix_reencode_speed = @'
 [Outside the hardware-decode set] Processing still works, so this is optional. For speed, re-encode to HEVC (NVENC):
-  ffmpeg -i "{0}" -map 0 -map -0:d{2} -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_hevc.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d{2} -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_hevc.mkv"
   Note: re-encoding degrades quality. If you only process the file once, taking the slow path is often the better trade
 '@
     fix_color_convert = @'
 [HDR source] Tone-map and convert to BT.709 (SDR) (re-encode):
-  ffmpeg -i "{0}" -vf "zscale=t=linear:npl=100,tonemap=hable,zscale=t=bt709:m=bt709:r=tv,format=yuv420p" -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_bt709.mkv"
+  ffmpeg -i "{0}" -vf "zscale=t=linear:npl=100,tonemap=hable,zscale=t=bt709:m=bt709:r=tv,format=yuv420p" -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_bt709.mkv"
   Note: for non-HDR SDR sources (e.g. smpte240m), replace the zscale part with -vf "colorspace=bt709,format=yuv420p"
 '@
     fix_color_tag_meta = @'
 [Missing color space tag] If the actual colors are BT.709, just writing the metadata fixes it (lossless):
-  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1 "{1}_tagged.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1 -avoid_negative_ts disabled "{1}_tagged.mkv"
   Note: for SD (DVD) sources whose actual colors are BT.601, use colour_primaries=5:transfer_characteristics=6:matrix_coefficients=5
 '@
     fix_color_tag_reencode = @'
 [Missing color space tag] {2} does not support writing tags into the bitstream.
   No action needed if jasna's auto guess (HD→BT.709 / SD→BT.601) gives correct colors.
   Only tag via re-encode if colors are off:
-  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy "{1}_tagged.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -avoid_negative_ts disabled "{1}_tagged.mkv"
 '@
     fix_range_tag_meta = @'
 [Unknown color range] Most videos use limited (TV) range. Add the tag and remux (lossless):
-  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=video_full_range_flag=0 "{1}_range.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=video_full_range_flag=0 -avoid_negative_ts disabled "{1}_range.mkv"
   Note: if pix_fmt is yuvj* (full range), use video_full_range_flag=1 instead
 '@
     fix_range_tag_reencode = @'
 [Unknown color range] {2} does not support lossless range-tag writing.
   lada-ex can still process it via PyAV fallback (only slower). Re-encode if it bothers you:
-  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -color_range tv -c:a copy "{1}_range.mkv"
+  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -color_range tv -c:a copy -avoid_negative_ts disabled "{1}_range.mkv"
 '@
     fix_vfr = @'
 [VFR / PTS gap] Remux does not fix this. To fix reliably, re-encode to CFR:
-  ffmpeg -i "{0}" -fps_mode cfr -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_cfr.mkv"
+  ffmpeg -i "{0}" -fps_mode cfr -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_cfr.mkv"
   Note: this degrades quality, so first try processing as-is and only do this if AV desync appears
 '@
     fix_interlace = @'
 [Interlaced] Deinterlace and re-encode:
-  ffmpeg -i "{0}" -vf bwdif -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_deint.mkv"
+  ffmpeg -i "{0}" -vf bwdif -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_deint.mkv"
 '@
     fix_reencode_broken = @'
 [Bitstream corruption] Skip the broken parts and rebuild by re-encoding:
-  ffmpeg -err_detect ignore_err -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -c:a aac "{1}_repaired.mkv"
+  ffmpeg -err_detect ignore_err -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -c:a aac -avoid_negative_ts disabled "{1}_repaired.mkv"
   Note: frames at corrupted spots will be missing/glitched. If you can re-obtain the source, prefer that
 '@
     fix_even_dims = @'
 [Odd dimensions] Crop to even dimensions and re-encode:
-  ffmpeg -i "{0}" -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_even.mkv"
+  ffmpeg -i "{0}" -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_even.mkv"
   Note: this shaves 1px off an edge. To pad instead, use -vf "pad=ceil(iw/2)*2:ceil(ih/2)*2"
 '@
     fix_pixfmt_420 = @'
 [Chroma / bit depth] Convert to 8-bit 4:2:0 and re-encode:
-  ffmpeg -i "{0}" -vf format=yuv420p -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy "{1}_420.mkv"
+  ffmpeg -i "{0}" -vf format=yuv420p -c:v hevc_nvenc -preset p5 -cq 19 -c:a copy -avoid_negative_ts disabled "{1}_420.mkv"
 '@
 
     # --- verdict labels ---
@@ -554,6 +567,8 @@ $JasnaSpecs = @{
     SegSampleFieldOrder = $false
     # start_pts より前のフレーム (途中 GOP カットの非表示の先頭) を全バックエンドで捨てるか (0.12.1 以降)
     DropsLeadIn   = $false
+    # 映像の 1 フレーム以内の開始遅延を mp4 出力で落とすか。0.7.2 は ffmpeg サブプロセスで mkv に mux するため対象外
+    ShortStartLost = $false
   }
   "0.8.1" = @{
     HwCodecs      = @("h264", "hevc", "vp9", "av1")
@@ -575,6 +590,10 @@ $JasnaSpecs = @{
     AudioNoTsKey  = "jasna_audio_no_ts"
     SegSampleFieldOrder = $false
     DropsLeadIn   = $false
+    # 映像の start_time が 0 より大きく 1 フレーム以内だと、mp4 出力で映像だけが 0 秒開始になり音声が遅れる。
+    # フレームの pts を元の時刻のまま NVENC (bf=4, b_ref_mode=middle) に渡し PyAV で mp4 に mux する構造は
+    # 0.8.1 以降で共通 (movenc の edit list 計算による。実測は 0.12.1 の hevc/h264: 0.033s で発生、0.034s 以上は保持)
+    ShortStartLost = $true
   }
 }
 # 0.9.1: 入力に関わる仕様は 0.8.1 と同一のため同じテーブルを共有する (v0.8.1..v0.9.1 のソース比較による)。
@@ -631,6 +650,8 @@ function New-CheckResult([System.IO.FileInfo]$File) {
     File     = $File
     MetaLine = ""
     Codec    = ""
+    VideoStart  = $null  # 映像ストリームの start_time (秒)。zero_start の修復コマンドで使う
+    FormatStart = 0.0    # コンテナの start_time (秒)。ffmpeg CLI はこれを差し引いて出力するため、差分だけを -output_ts_offset で補正する
     Findings = [System.Collections.Generic.List[object]]::new()  # Severity/Scope/Message/FixKey
     Failed   = $false   # ffprobe 自体が失敗 (メタデータ無し)
   }
@@ -750,6 +771,8 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
   $fieldOrder = $vStream.field_order
   $startTime  = $null
   if ($null -ne $vStream.start_time -and $vStream.start_time -ne "N/A") { $startTime = [double]$vStream.start_time }
+  $r.VideoStart = $startTime
+  if ($null -ne $fmt.start_time -and "$($fmt.start_time)" -ne "N/A") { $r.FormatStart = [double]$fmt.start_time }
 
   # --- jasna 判定に使う追加メタデータ ---
   # ffprobe の JSON キーは color_transfer。color_trc は ffmpeg CLI 側のオプション名で JSON には出ない
@@ -874,6 +897,21 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
     if ($bitDepth -gt $JasnaSpec.MaxBitDepth) {
       Add-JasnaFinding $r "WARN" `
         ((T 'jasna_bitdepth_reduced') -f $bitDepth, $vStream.pix_fmt, $JasnaSpec.MaxBitDepth) "pixfmt_420"
+    }
+  }
+
+  # 映像の開始遅延が 1 フレーム以内 (0 < start_time <= 1/fps)。jasna はフレームの pts を元の時刻のまま
+  # NVENC に渡して PyAV で mp4 に mux するが、movenc は初期遅延を「dts<=0 のパケットの最小 cts」から
+  # 計算するため、遅延が 1 フレーム以内だと edit list の空区間が作られず映像だけが 0 秒開始になる。
+  # コピーされる音声は元の時刻のままなので、その分だけ音声が遅れる。音声が無ければ相対ずれは起きない。
+  # B フレーム入り mp4 (先頭 dts<0) を ffmpeg 既定のまま mkv に remux すると全ストリームが +1 フレーム
+  # 遅れて始まり、この条件にちょうど当たる (1.6.1 から修復コマンドは -avoid_negative_ts disabled で回避)
+  if ($JasnaSpec.ShortStartLost -and $aStream -and $null -ne $startTime -and $startTime -gt 0) {
+    $frameDur = 0.0
+    if ($avgFps -gt 0) { $frameDur = 1.0 / $avgFps } elseif ($fps -gt 0) { $frameDur = 1.0 / $fps }
+    # mkv の start_time は ms 単位に丸められるため 1.5 ms の余裕を持たせる
+    if ($frameDur -gt 0 -and $startTime -le ($frameDur + 0.0015)) {
+      Add-JasnaFinding $r "WARN" ((T 'jasna_short_start') -f $startTime, [math]::Round($startTime * 1000)) "zero_start"
     }
   }
 
@@ -1181,6 +1219,17 @@ function Get-FixSuggestion([string]$FixKey, $Result) {
   switch ($FixKey) {
     "genpts" { (T 'fix_genpts') -f $p, $stem }
     "remux"  { (T 'fix_remux')  -f $p, $stem }
+    "zero_start" {
+      # ffmpeg CLI は入力コンテナの start_time を差し引いて出力するため、映像がそれより遅く始まる分だけ
+      # -output_ts_offset で前にずらす (映像とコンテナの開始が同じなら不要)
+      $shift = 0.0
+      if ($null -ne $Result.VideoStart) { $shift = [double]$Result.VideoStart - [double]$Result.FormatStart }
+      $offs = ''
+      if ($shift -gt 0.0005) {
+        $offs = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, " -output_ts_offset -{0:0.###}", $shift)
+      }
+      (T 'fix_zero_start') -f $p, $stem, $offs
+    }
     "jasna_reencode" {
       $deint = if ($Result.Findings | Where-Object { $_.FixKey -eq "interlace" }) { ' -vf bwdif' } else { '' }
       (T 'fix_jasna_reencode') -f $p, $stem, $deint

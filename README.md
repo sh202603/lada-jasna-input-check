@@ -2,7 +2,7 @@
 
 **日本語** | [English](README.en.md)
 
-Version: 1.6.0
+Version: 1.6.1
 
 [lada-ex](https://codeberg.org/comman/lada-ex) / [jasna](https://github.com/Kruk2/jasna) に投入する動画を、処理を始める前に検査する PowerShell 製のツールです。
 
@@ -315,6 +315,7 @@ jasna 0.8.1 でメディア層が python_vali/PyNvVideoCodec から **PyAV に�
 | 字幕 / データ / 添付 / チャプター | WARN | WARN | 一部のみ WARN | 一部のみ WARN | 一部のみ WARN | 0.9.1 以前は出力に引き継がれず失われます（映像 1 本 + 音声のみが muxing 対象）。0.10.0 以降は出力へコピーされるため、失われうるもの（コーデックを持たないデータ、mkv 以外へ出力する場合の添付、出力コンテナが対応しないビットマップ字幕）だけを WARN にします。mp4 / mov のチャプター用テキストトラックはチャプターとして引き継がれるため対象外です |
 | 映像ストリームが複数 | WARN | WARN | WARN | WARN | WARN | 先頭の 1 本のみ処理されます。0.9.1 以前は残りが出力から失われ、0.10.0 以降は**未処理のまま**出力にコピーされます（モザイクの残った映像が出力に含まれます） |
 | 音声パケットに PTS/DTS が無い | WARN | WARN | WARN | WARN | WARN | 0.9.1 以前は該当パケットが破棄されます。0.10.0 以降は破棄されずタイムスタンプ未設定のまま mux され、muxer の推定値で配置されるため音ずれの恐れがあります（`standard` 以上で検査） |
+| 映像の開始時刻が 0 より大きく 1 フレーム以内（音声あり） | — | WARN | WARN | WARN | WARN | jasna は映像を元の時刻のままエンコードしますが、mp4 出力の muxer が 1 フレーム以内の初期遅延を edit list に残さないため、映像だけが 0 秒開始になり、コピーされる音声がその分（29.97fps なら最大 33 ms）遅れます。B フレーム入りの mp4 を `-c copy` で mkv に remux すると、ffmpeg の既定動作が先頭の負の DTS を避けるために全ストリームを 1 フレーム遅らせるため、この条件にちょうど当たります（本ツールの修復コマンドは 1.6.1 から `-avoid_negative_ts disabled` を付けて回避します）。0.7.2 は ffmpeg で mkv に出力するため対象外です。0.12.1 の hevc / h264 で実測し、0.033 s で発生、0.034 s 以上では保持されました |
 | フォルダ走査の対象外拡張子 | WARN | WARN | WARN | WARN | WARN | jasna のフォルダ走査は `.mp4 .mkv .avi .mov .wmv .flv .webm` のみが対象です。ファイルを個別に指定すれば処理できます（フォルダ指定時のみ検出） |
 
 > `duration` の欠落は jasna 固有ではなく lada-ex でも `KeyError` で停止するため、1.4.0 から共通判定（FAIL）に移しました。
@@ -353,7 +354,7 @@ jasna 仕様バージョン: 0.12.1
 
   --- 対処 ---
   [PTS 異常] PTS を再生成して mkv に remux (無劣化・高速):
-    ffmpeg -fflags +genpts -i "..." -map 0 -map -0:d -c copy -avoid_negative_ts make_zero "..._fixed.mkv"
+    ffmpeg -fflags +genpts -i "..." -map 0 -map -0:d -c copy -avoid_negative_ts disabled "..._fixed.mkv"
 ```
 
 - 判定は、FAIL があれば `NG`、WARN のみなら `注意`、何も無ければ `OK` です。
@@ -367,8 +368,9 @@ jasna 仕様バージョン: 0.12.1
 
 | キー | 対象の問題 | 提示する内容 | 劣化 |
 |---|---|---|---|
-| genpts | PTS の欠落／負値／重複、DTS の逆行 | `-fflags +genpts ... -c copy -avoid_negative_ts make_zero` で mkv に remux | 無劣化 |
+| genpts | PTS の欠落／負値／重複、DTS の逆行 | `-fflags +genpts ... -c copy -avoid_negative_ts disabled` で mkv に remux | 無劣化 |
 | remux | コンテナ破損・フォルダ走査対象外の拡張子・メタデータ欠落 | `-c copy` で mkv に remux（`-err_detect ignore_err` の注記付き） | 無劣化 |
+| zero_start | 映像の開始時刻が 0 より大きく 1 フレーム以内（jasna） | `-c copy -avoid_negative_ts disabled` で mkv に remux。映像がコンテナの開始より遅く始まる場合は、その差分を `-output_ts_offset` で前にずらします | 無劣化 |
 | jasna_reencode | jasna 非対応のコーデック（0.7.2）、`--segments` 非対応のコーデック | `hevc_nvenc` で再エンコード。インターレース検出時は `-vf bwdif` を自動付与 | 再エンコード |
 | reencode_speed | lada-ex の NVDEC 対象外、または jasna 0.8.1 以降のハードウェアデコード対象外のコーデック | 同上。ただし処理自体は通るため**対処は任意**である旨を明記 | 再エンコード |
 | even_dims | 幅または高さが奇数 | `crop=trunc(iw/2)*2:trunc(ih/2)*2` で偶数化して再エンコード（`pad` での代替も注記） | 再エンコード |
@@ -387,8 +389,10 @@ jasna 仕様バージョン: 0.12.1
 修復コマンドの出力（および後述の `-FixScript` が書き出す ffmpeg コマンド）は、入力の拡張子にかかわらず常に `.mkv`（Matroska）にしています。入力と同じ拡張子では修復にならない／失敗するケースがあるためです。
 
 - **拡張子そのものが修復対象**: フォルダ走査で拾われない拡張子（例: `.flv`）のとき、同じ拡張子で出すと走査対象外のままになります。`.mkv` は lada-ex / jasna のどちらのフォルダ走査でも対象です。
-- **mkv が最も寛容**: 負 PTS・PTS 欠落・特殊な time_base などを `+genpts` / `-avoid_negative_ts make_zero` で作り直したストリームを mp4 に戻すと制約に引っかかり再発・失敗しやすい一方、mkv は素直に格納できます。
+- **mkv が最も寛容**: 負 PTS・PTS 欠落・特殊な time_base などを `+genpts` で作り直したストリームを mp4 に戻すと制約に引っかかり再発・失敗しやすい一方、mkv は素直に格納できます。
 - **コーデックを選ばない**: `.avi` / `.wmv` / `.vob` などへ HEVC を正規に格納できないコンテナでも、mkv なら確実に収まります。
+
+すべての修復コマンドに `-avoid_negative_ts disabled` を付けています。B フレーム入りの mp4 は先頭パケットの DTS が負で、mkv は DTS を格納しないのでそのまま入れられますが、ffmpeg の既定（`auto`）は mkv 出力で DTS が 0 以上になるよう全ストリームを 1 フレーム分遅らせます。この遅れが jasna の mp4 出力で音ズレになる（「jasna 固有の判定」を参照）ため、シフトを無効にしています。ffmpeg はコンテナの start_time を差し引いて出力するので、負の PTS の素材でも出力に負の時刻は残りません。AAC のプライミング（元の mp4 では edit list で表現される先頭の約 21 ms）だけは音声の開始時刻が負のまま mkv に入りますが、元の mp4 と同じ意味で、再生・処理に支障はありません。
 
 なお、`-map 0` で全ストリームをコピーする修復コマンドには `-map -0:d` を併用し、データストリーム（例: mp4 の `bin_data` チャプターテキスト）を除外しています。Matroska は audio/video/subtitle のみ格納可能で、データストリームを含めると `Only audio, video, and subtitles are supported for Matroska` でヘッダ生成に失敗するためです。`-map -0:d` はデータストリームが無いファイルでは無害です。
 
