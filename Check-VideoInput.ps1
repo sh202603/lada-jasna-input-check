@@ -47,8 +47,8 @@
 #             パケットは破棄されずそのまま mux される
 #     0.11.1: start_pts 欠落を 0 として扱うようになり、GUI プレビューの TypeError が解消
 #     0.12.1: --segments は field_order がインターレースでも、サンプリングした実フレームが
-#             プログレッシブなら通す。start_pts より前の非表示フレーム (途中 GOP カット) は捨てる。
-#             既定の判定基準はこのバージョン
+#             プログレッシブなら通す。start_pts より前の非表示フレーム (途中 GOP カット) は捨てる
+#     0.12.2: --segments の CFR 要求が無くなり VFR も通す。既定の判定基準はこのバージョン
 #     0.8.1+ : 映像の start_time が 0 より大きく 1 フレーム以内だと、mp4 出力で映像だけが 0 秒開始になり
 #             コピーされた音声がその分遅れる (movenc の edit list 計算による。B フレーム入り mp4 を
 #             ffmpeg 既定のまま mkv に remux すると全ストリームが 1 フレーム遅れてこの条件に当たる)
@@ -68,8 +68,8 @@ param(
 
   # 判定基準とする jasna のバージョン。0.8.1 でメディア層が PyAV に移行し制約が大きく変わった。
   # -Target が jasna / both のときのみ意味を持つ
-  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1")]
-  [string]$JasnaVersion = "0.12.1",
+  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1", "0.12.2")]
+  [string]$JasnaVersion = "0.12.2",
 
   # jasna の --segments (スマートレンダリング) 使用を前提に厳格な追加チェックを行う (0.8.1 以降)
   [switch]$Segments,
@@ -97,7 +97,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ツールのバージョン。リリースごとに更新する (README.md / README.en.md のバージョン行も同時に更新すること)
-$ToolVersion = "1.6.1"
+$ToolVersion = "1.7.0"
 
 # -Version: ffprobe/ffmpeg の検出より前に処理する (ツール未導入でも表示できるように)
 if ($Version) {
@@ -565,6 +565,8 @@ $JasnaSpecs = @{
     AudioNoTsKey  = "jasna_audio_no_ts"
     # --segments の field_order ゲートで実フレームをサンプリングして再判定するか (0.12.1 以降)
     SegSampleFieldOrder = $false
+    # --segments が CFR を要求するか (0.12.2 で撤廃)
+    SegRequiresCfr = $true
     # start_pts より前のフレーム (途中 GOP カットの非表示の先頭) を全バックエンドで捨てるか (0.12.1 以降)
     DropsLeadIn   = $false
     # 映像の 1 フレーム以内の開始遅延を mp4 出力で落とすか。0.7.2 は ffmpeg サブプロセスで mkv に mux するため対象外
@@ -589,6 +591,7 @@ $JasnaSpecs = @{
     MultiVideoKey = "jasna_multi_video"
     AudioNoTsKey  = "jasna_audio_no_ts"
     SegSampleFieldOrder = $false
+    SegRequiresCfr = $true
     DropsLeadIn   = $false
     # 映像の start_time が 0 より大きく 1 フレーム以内だと、mp4 出力で映像だけが 0 秒開始になり音声が遅れる。
     # フレームの pts を元の時刻のまま NVENC (bf=4, b_ref_mode=middle) に渡し PyAV で mp4 に mux する構造は
@@ -626,6 +629,11 @@ $JasnaSpecs["0.11.1"].StartPtsTypeError = $false
 $JasnaSpecs["0.12.1"] = $JasnaSpecs["0.11.1"].Clone()
 $JasnaSpecs["0.12.1"].SegSampleFieldOrder = $true
 $JasnaSpecs["0.12.1"].DropsLeadIn = $true
+# 0.12.2: 入力の可否は 0.12.1 と同一。変わったのは --segments の CFR 要求の撤廃のみ (480cf6c8)。
+# スマートレンダリングはソースのタイムスタンプを保持するため VFR でも成立し、フレーム数の計算も
+# r_frame_rate から平均フレームレート (probe.py の mean_fps) に変わった
+$JasnaSpecs["0.12.2"] = $JasnaSpecs["0.12.1"].Clone()
+$JasnaSpecs["0.12.2"].SegRequiresCfr = $false
 $JasnaSpec = $JasnaSpecs[$JasnaVersion]
 
 # jasna 0.10.0 以降で出力コンテナが対応しないとスキップされうるビットマップ字幕
@@ -1183,8 +1191,8 @@ function Test-JasnaSegments($Result, $File, [string]$Codec, [string]$PixFmt,
       Add-JasnaFinding $Result "FAIL" ((T 'seg_h264_profile') -f $VProfile, ($SegH264Profiles -join "/")) "jasna_reencode"
     }
   }
-  # CFR 必須。共通の VFR 検出 (1%) より厳しい 0.1% なので両方出ることがある
-  if ($Fps -and $Fps -gt 0 -and $AvgFps -and $AvgFps -gt 0) {
+  # 0.12.1 以前は CFR 必須。共通の VFR 検出 (1%) より厳しい 0.1% なので両方出ることがある
+  if ($JasnaSpec.SegRequiresCfr -and $Fps -and $Fps -gt 0 -and $AvgFps -and $AvgFps -gt 0) {
     $devPct = [math]::Abs($Fps - $AvgFps) / $Fps * 100
     if ($devPct -gt 0.1) {
       Add-JasnaFinding $Result "FAIL" ((T 'seg_vfr') -f $devPct) "vfr"
