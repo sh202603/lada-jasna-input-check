@@ -2,7 +2,7 @@
 
 [日本語](README.md) | **English**
 
-Version: 1.8.0
+Version: 1.9.0
 
 A PowerShell tool that inspects videos before you feed them to [lada-ex](https://codeberg.org/comman/lada-ex) / [jasna](https://github.com/Kruk2/jasna).
 
@@ -150,7 +150,7 @@ This wrapper works as follows.
 | `-Path` (position 0, required) | file or folder | — | Specifying a folder inspects all videos with target extensions at once |
 | `-Target` | `lada` / `jasna` / `both` | `both` | The tool to judge against. Affects the verdict line, fixes, and exit code |
 | `-Level` | `quick` / `standard` / `full` | `standard` | Inspection depth (see table below) |
-| `-JasnaVersion` | `0.7.2` / `0.8.1` / `0.9.1` / `0.10.0` / `0.11.1` / `0.12.1` / `0.12.2` / `0.12.4` | `0.12.4` | The jasna version to judge against. jasna 0.8.1 moved its media layer to PyAV, which changed the input constraints substantially (from 0.9.1 on, whether an input is accepted is the same as in 0.8.1; later versions changed only how extra streams, `start_pts`, the `--segments` interlace check and CFR requirement, hidden lead-in frames, and a missing `duration` are handled). Only meaningful when `-Target` is `jasna` or `both` |
+| `-JasnaVersion` | `0.7.2` / `0.8.1` / `0.9.1` / `0.10.0` / `0.11.1` / `0.12.1` / `0.12.2` / `0.12.4` / `0.13.0` | `0.13.0` | The jasna version to judge against. jasna 0.8.1 moved its media layer to PyAV, which changed the input constraints substantially (from 0.9.1 on, whether an input is accepted is the same as in 0.8.1; later versions changed only how extra streams, `start_pts`, the `--segments` interlace check and CFR requirement, hidden lead-in frames, and a missing `duration` are handled, plus the new `--deinterlace` option and the `--segments` size limit). Only meaningful when `-Target` is `jasna` or `both` |
 | `-Segments` | switch | off | Adds the stricter checks that apply when jasna's `--segments` (smart rendering) is used. Active on 0.8.1 and later; a no-op on 0.7.2 |
 | `-Lang` | `ja` / `en` / `auto` | `auto` | Display language. `auto` shows Japanese if the OS culture is Japanese, otherwise English (the verdict and exit code are language-independent) |
 | `-Recurse` | switch | off | Also include subdirectories of the folder |
@@ -243,7 +243,7 @@ This is the set of extensions picked up by lada-ex's folder scan (see below) plu
 | 2 | ffprobe fails to parse (container corruption) | FAIL | remux |
 | 3 | No video stream | FAIL | — |
 | 4 | Cannot determine frame rate (e.g. `r_frame_rate` denominator 0) | FAIL | remux |
-| 5 | Cannot determine duration | FAIL (not for jasna 0.12.4) | remux |
+| 5 | Cannot determine duration | FAIL (not for jasna 0.12.4 and later) | remux |
 | 6 | Cannot determine resolution | FAIL | — |
 | 7 | Possible VFR (`r_frame_rate` and `avg_frame_rate` differ by more than 1%) | WARN | vfr |
 | 8 | Interlaced (`field_order` other than progressive/unknown) | WARN | interlace |
@@ -287,11 +287,11 @@ The criteria are based on the lada-ex 0.12.1-dev source (main as of 2026-10-12).
 
 ### jasna-specific judgments
 
-jasna 0.8.1 replaced its media layer wholesale (python_vali/PyNvVideoCodec → **PyAV**), which changed the input constraints substantially. `-JasnaVersion` selects which set of criteria to apply (default `0.12.4`).
+jasna 0.8.1 replaced its media layer wholesale (python_vali/PyNvVideoCodec → **PyAV**), which changed the input constraints substantially. `-JasnaVersion` selects which set of criteria to apply (default `0.13.0`).
 
 **0.9.1 has the same input constraints as 0.8.1** (established by comparing the v0.8.1 and v0.9.1 sources). 0.9.1 brought back VALI (NVDEC) as the primary decoder, but the `VALI → PyAV hardware decode → software decode` fallback chain is intact, so codec limitations still mean "slower", not "unsupported". The even-dimension requirement, the color-space coercion, the `duration` handling, and the `--segments` gates are unchanged. What 0.9.1 added (LUT, sharpening, scene detection, fMP4 output) is all on the processing side and does not affect whether an input is accepted.
 
-**0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4 also accept the same inputs as 0.8.1** (codec, dimensions, color space). Six things changed:
+**0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0 also accept the same inputs as 0.8.1** (codec, dimensions, color space). Eight things changed:
 
 - 0.10.0 preserves the source's container structure in the output. Every stream other than the processed video (subtitles, chapters, attachments, data, other video streams) is copied to the output; streams that cannot be copied are skipped with a log warning. Text subtitles are converted to `mov_text` / `webvtt` / `ass` to suit the output container. Audio packets with neither PTS nor DTS are no longer dropped.
 - 0.11.1 treats a missing `start_pts` as 0, so the GUI preview no longer aborts with a `TypeError`.
@@ -299,8 +299,10 @@ jasna 0.8.1 replaced its media layer wholesale (python_vali/PyNvVideoCodec → *
 - 0.12.1 drops frames before `start_pts` on every decoder. An mp4 cut with `-c copy` at a non-keyframe keeps hidden lead-in frames with negative PTS; these are no longer processed or written, so the output matches what players show.
 - 0.12.2 accepts variable-frame-rate input in `--segments` (see below).
 - 0.12.4 can process an input with no `duration` in either the stream or the container (e.g. an MPEG-TS whose download was cut short): it derives the length from the packet count and the frame rate. 0.12.2 and earlier abort with a `KeyError`.
+- 0.13.0 adds `--deinterlace` (`off` / `fast` / `double`, default `off`), which deinterlaces during processing without re-encoding first. It is off by default, so the interlace WARN stays and its message points to the option. jasna decides whether a video is interlaced from the picture itself, not from `field_order`, and skips videos taller than 1088.
+- 0.13.0 makes `--segments` reject inputs larger than the GPU encoder limit (see below).
 
-| Item | 0.7.2 | 0.8.1 / 0.9.1 | 0.10.0 | 0.11.1 | 0.12.1 / 0.12.2 / 0.12.4 | Rationale |
+| Item | 0.7.2 | 0.8.1 / 0.9.1 | 0.10.0 | 0.11.1 | 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0 | Rationale |
 |---|---|---|---|---|---|---|
 | Codec other than h264/hevc/vp9/av1 | **FAIL** | WARN | WARN | WARN | WARN | 0.7.2 requires NVDEC and cannot process it. 0.8.1 and later fall back to CPU decoding automatically, so the only cost is speed |
 | `color_space` not recognized | WARN | WARN | WARN | WARN | WARN | 0.8.1 added BT.2020 support. **In every version an unknown tag is silently coerced to BT.709 rather than raising**, so the real cost is shifted colors, not a crash |
@@ -308,7 +310,7 @@ jasna 0.8.1 replaced its media layer wholesale (python_vali/PyNvVideoCodec → *
 | Odd width or height | — | **FAIL** | **FAIL** | **FAIL** | **FAIL** | The NV12 / P010 conversion in 0.8.1 and later requires even dimensions and aborts **after encoding has started** |
 | `start_pts` missing | WARN | WARN | WARN | — | — | The GUI preview aborts with a `TypeError` (CLI runs still work). 0.11.1 and later treat it as 0, so it is no longer a problem |
 | HDR (PQ / HLG) | WARN | WARN | WARN | WARN | WARN | No tone mapping; the transfer characteristics pass straight through, so output is blown out or crushed |
-| Interlaced | WARN | WARN | WARN | WARN | WARN | jasna does not deinterlace |
+| Interlaced | WARN | WARN | WARN | WARN | WARN | jasna does not deinterlace. 0.13.0 deinterlaces during processing with `--deinterlace fast` / `double`, but the default is `off` |
 | Chroma other than 4:2:0 (4:2:2 / 4:4:4 / RGB) | WARN | WARN | WARN | WARN | WARN | Subsampled to 4:2:0, losing color resolution |
 | Bit depth above 10-bit | WARN | WARN | WARN | WARN | WARN | Reduced to 10-bit |
 | Negative-PTS packets | WARN | WARN | WARN | WARN | WARN (conditional) | 0.7.2 drops them (missing head). 0.8.1 and later keep them and shift the origin to 0. 0.12.1 and later drop frames before `start_pts`, so when `start_pts` is 0 or more (e.g. an mp4 cut mid-GOP, where the negative-PTS frames are hidden lead-in) this is not a problem; it is a WARN only when `start_pts` itself is negative |
@@ -318,7 +320,7 @@ jasna 0.8.1 replaced its media layer wholesale (python_vali/PyNvVideoCodec → *
 | Video start time greater than 0 but within one frame (with audio) | — | WARN | WARN | WARN | WARN | jasna encodes the video at its original timestamps, but the mp4 muxer does not keep an initial delay shorter than one frame in the edit list, so only the video is pulled to 0 s and the copied audio starts that much later (up to 33 ms at 29.97 fps). Remuxing a B-frame mp4 to mkv with `-c copy` hits exactly this condition, because ffmpeg's default delays every stream by one frame to avoid the negative DTS of the first packet (since 1.6.1 this tool's repair commands add `-avoid_negative_ts disabled` to prevent it). 0.7.2 is not affected because it writes mkv via ffmpeg. Measured on 0.12.1 with hevc / h264: it occurs at 0.033 s and the offset is preserved from 0.034 s up |
 | Extension outside the folder-scan list | WARN | WARN | WARN | WARN | WARN | jasna's folder scan only covers `.mp4 .mkv .avi .mov .wmv .flv .webm`. Passing the file individually still works (detected only for folder input) |
 
-> A missing `duration` is not jasna-specific: lada-ex also aborts with a `KeyError`, so since 1.4.0 it is a common check (FAIL). jasna 0.12.4 no longer aborts, so with `-JasnaVersion 0.12.4` it is treated as a lada-ex-specific FAIL.
+> A missing `duration` is not jasna-specific: lada-ex also aborts with a `KeyError`, so since 1.4.0 it is a common check (FAIL). jasna 0.12.4 no longer aborts, so with `-JasnaVersion 0.12.4` and later it is treated as a lada-ex-specific FAIL.
 
 ### Extra checks for `--segments` (`-Segments`)
 
@@ -330,11 +332,12 @@ jasna's `--segments` (smart rendering) is far stricter than the normal path, and
 | `pix_fmt` | `yuv420p` / `yuvj420p` / `nv12` / `yuv420p10le` / `p010le` only |
 | Interlacing | Progressive only. 0.12.1 and later still accept a source whose `field_order` says interlaced if 8 frames decoded at each of 0/25/50/75% are all progressive, so the tool reads the same positions with ffprobe (if they cannot be read, it FAILs on `field_order` alone) |
 | 10-bit H.264 | Not supported |
+| Frame size | From 0.13.0, inputs whose longer side exceeds the GPU encoder limit (4096 for H.264, 8192 for HEVC / AV1) are rejected. Restoring the whole video without ranges still works (with the default HEVC output). The CPU encoder passes this gate, but it cannot cut ranges out and re-encodes the whole video |
 | H.264 profile | `baseline` / `constrained baseline` / `main` / `high` only |
 | Frame rate | CFR required up to 0.12.1 (`r_frame_rate` and `avg_frame_rate` within 0.1% — stricter than the common VFR check). 0.12.2 also accepts VFR, so it is not checked there |
 | Input extension | Output containers are limited to `.mp4` / `.mov` / `.mkv`, so anything else requires specifying the output extension explicitly |
 
-0.7.2 has no `--segments` at all, so combining `-Segments` with `-JasnaVersion 0.7.2` adds nothing. The gates are identical from 0.8.1 through 0.11.1; 0.12.1 changed the interlace check, and 0.12.2 dropped the CFR requirement (0.10.0 made `--segments` available on AMD GPUs (AMF), but the AMD-only handling of H.264 with 4 or more consecutive B-frames — rejected in 0.10.0, a full re-encode of the whole video from 0.11.1 on — is not checked, because the tool cannot know the GPU vendor. The AMD-only minimum frame size added in 0.12.1 (the AMF encoder rejects frames smaller than 96x38 for H.264, 384x128 for HEVC, 320x128 for AV1) is not checked for the same reason).
+0.7.2 has no `--segments` at all, so combining `-Segments` with `-JasnaVersion 0.7.2` adds nothing. The gates are identical from 0.8.1 through 0.11.1; 0.12.1 changed the interlace check, 0.12.2 dropped the CFR requirement, and 0.13.0 added the frame-size limit (0.10.0 made `--segments` available on AMD GPUs (AMF), but the AMD-only handling of H.264 with 4 or more consecutive B-frames — rejected in 0.10.0, a full re-encode of the whole video from 0.11.1 on — is not checked, because the tool cannot know the GPU vendor. The AMD-only minimum frame size added in 0.12.1 (the AMF encoder rejects frames smaller than 96x38 for H.264, 384x128 for HEVC, 320x128 for AV1) is not checked for the same reason).
 
 ---
 
@@ -344,13 +347,13 @@ Each file is shown like this.
 
 ```
 Checking 1 file(s) / Target=both / Level=quick
-jasna spec version: 0.12.4
+jasna spec version: 0.13.0
 
 === sample.mp4 ===
   Metadata: mp4 / h264 / 1921x1080 / yuv420p / 29.97fps / 0:12:34 / audio: aac
   [WARN] (lada-ex) Negative start PTS (first_pts=-2002). ...
-  [FAIL] (jasna 0.12.4) Odd width or height (1921x1080). jasna requires even dimensions for NV12 conversion ...
-  Verdict: lada-ex → WARN / jasna 0.12.4 → NG
+  [FAIL] (jasna 0.13.0) Odd width or height (1921x1080). jasna requires even dimensions for NV12 conversion ...
+  Verdict: lada-ex → WARN / jasna 0.13.0 → NG
 
   --- Fixes ---
   [PTS problem] Regenerate PTS and remux to mkv (lossless, fast):
@@ -404,7 +407,7 @@ Note that repair commands that copy all streams with `-map 0` also use `-map -0:
 - It does not validate the resolution / aspect ratio of VR material (VR180/VR360/TAB) (lada-ex has no such validation logic either).
 - Beyond showing the codec name, audio is only checked at `standard` and above for packets that have neither PTS nor DTS (jasna drops those). Container-incompatible audio is re-encoded to AAC by jasna automatically, so no pre-check is needed.
 - The judgment criteria are based on lada-ex / jasna's requirements at the time of investigation. When the tools' specs change, the constants at the top of the script need review (for jasna, the version-keyed `$JasnaSpecs` table).
-- `-JasnaVersion` only offers the versions that have been investigated (0.7.2 / 0.8.1 / 0.9.1 / 0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4). For other versions, pick whichever behaves most closely (0.9.1 for any 0.9.x, 0.10.0 for 0.10.x, 0.11.1 for 0.11.x, 0.12.2 for 0.12.2 and 0.12.3, 0.12.4 for any later 0.12.x).
+- `-JasnaVersion` only offers the versions that have been investigated (0.7.2 / 0.8.1 / 0.9.1 / 0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0). For other versions, pick whichever behaves most closely (0.9.1 for any 0.9.x, 0.10.0 for 0.10.x, 0.11.1 for 0.11.x, 0.12.2 for 0.12.2 and 0.12.3, 0.12.4 for any later 0.12.x, 0.13.0 for any 0.13.x).
 
 ---
 

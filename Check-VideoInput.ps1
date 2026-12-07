@@ -50,6 +50,8 @@
 #             プログレッシブなら通す。start_pts より前の非表示フレーム (途中 GOP カット) は捨てる
 #     0.12.2: --segments の CFR 要求が無くなり VFR も通す
 #     0.12.4: duration が無くてもパケット数とフレームレートから算出して処理する (KeyError にならない)。
+#     0.13.0: --deinterlace (既定 off) が追加され、処理中にデインターレースできる。--segments は
+#             GPU エンコーダの上限 (H.264 は長辺 4096、HEVC / AV1 は 8192) を超える入力を拒否する。
 #             既定の判定基準はこのバージョン
 #     0.8.1+ : 映像の start_time が 0 より大きく 1 フレーム以内だと、mp4 出力で映像だけが 0 秒開始になり
 #             コピーされた音声がその分遅れる (movenc の edit list 計算による。B フレーム入り mp4 を
@@ -70,8 +72,8 @@ param(
 
   # 判定基準とする jasna のバージョン。0.8.1 でメディア層が PyAV に移行し制約が大きく変わった。
   # -Target が jasna / both のときのみ意味を持つ
-  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1", "0.12.2", "0.12.4")]
-  [string]$JasnaVersion = "0.12.4",
+  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1", "0.12.2", "0.12.4", "0.13.0")]
+  [string]$JasnaVersion = "0.13.0",
 
   # jasna の --segments (スマートレンダリング) 使用を前提に厳格な追加チェックを行う (0.8.1 以降)
   [switch]$Segments,
@@ -99,7 +101,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ツールのバージョン。リリースごとに更新する (README.md / README.en.md のバージョン行も同時に更新すること)
-$ToolVersion = "1.8.0"
+$ToolVersion = "1.9.0"
 
 # -Version: ffprobe/ffmpeg の検出より前に処理する (ツール未導入でも表示できるように)
 if ($Version) {
@@ -143,6 +145,7 @@ $Strings = @{
     jasna_start_pts_missing = 'start_pts がありません。jasna の GUI プレビューが TypeError で停止します (CLI での実行は可能)'
     jasna_hdr              = 'HDR 素材 (color_trc={0})。jasna はトーンマップを一切行わず転送特性をそのまま通すため、白飛び/暗転した出力になります'
     jasna_interlace        = 'インターレース素材 (field_order={0})。jasna はデインターレースを行わないため、櫛状ノイズが出力に残り検出精度も落ちます'
+    jasna_interlace_optin  = 'インターレース素材 (field_order={0})。jasna は既定ではデインターレースを行わないため、櫛状ノイズが出力に残り検出精度も落ちます。--deinterlace fast を指定すれば事前の再エンコード無しで処理中にデインターレースできます (jasna は field_order ではなく実画像で判定し、高さ 1088 超は対象外)'
     jasna_chroma           = 'クロマサブサンプリングが 4:2:0 以外 (pix_fmt={0})。jasna は 4:2:0 に間引いて処理するため色解像度が失われます'
     jasna_bitdepth_reduced = '{0}bit 素材 (pix_fmt={1})。jasna は {2}bit に落として処理します'
     jasna_extra_streams    = '{0}は jasna の出力に引き継がれず黙って失われます (映像 1 本 + 音声のみが muxing 対象)'
@@ -165,6 +168,7 @@ $Strings = @{
     seg_field_order_sampled = '--segments はプログレッシブ素材のみ対応 (field_order={0})。0/25/50/75% 地点の実フレームにもインターレースがあります'
     seg_field_order_nosample = '--segments はプログレッシブ素材のみ対応 (field_order={0})。実フレームを読み取れず jasna と同じ再判定ができないため、フラグのみで判定しています'
     seg_h264_10bit         = '10bit の H.264 は --segments 非対応'
+    seg_max_side           = '--segments は GPU エンコーダの上限を超える解像度に非対応 ({0} は長辺 {1} px まで、この動画は {2}x{3})。範囲指定をやめて動画全体を処理してください'
     seg_h264_profile       = 'H.264 の profile {0} は --segments 非対応 — 対応は {1}'
     seg_vfr                = '--segments は CFR 必須。r_frame_rate と avg_frame_rate が {0:0.###}% ずれています (許容 0.1%)'
     seg_ext                = '--segments の出力コンテナは {0} のみ。入力の拡張子は {1} なので、出力の拡張子を明示的に指定してください'
@@ -329,6 +333,7 @@ $Strings = @{
     jasna_start_pts_missing = 'start_pts is missing. jasna''s GUI preview aborts with a TypeError (CLI runs still work)'
     jasna_hdr              = 'HDR source (color_trc={0}). jasna performs no tone mapping and passes the transfer characteristics through, so the output looks blown out or crushed'
     jasna_interlace        = 'Interlaced source (field_order={0}). jasna does not deinterlace, so combing remains in the output and detection accuracy drops'
+    jasna_interlace_optin  = 'Interlaced source (field_order={0}). jasna does not deinterlace by default, so combing remains in the output and detection accuracy drops. Pass --deinterlace fast to deinterlace during processing without re-encoding first (jasna decides from the picture, not field_order, and skips videos taller than 1088)'
     jasna_chroma           = 'Chroma subsampling is not 4:2:0 (pix_fmt={0}). jasna subsamples to 4:2:0, losing color resolution'
     jasna_bitdepth_reduced = '{0}-bit source (pix_fmt={1}). jasna reduces it to {2}-bit'
     jasna_extra_streams    = '{0} will be silently lost — jasna muxes only the first video stream plus the audio streams'
@@ -351,6 +356,7 @@ $Strings = @{
     seg_field_order_sampled = '--segments supports progressive sources only (field_order={0}). Frames sampled at 0/25/50/75% are interlaced as well'
     seg_field_order_nosample = '--segments supports progressive sources only (field_order={0}). The frames could not be read to re-check them the way jasna does, so this verdict is based on the flag alone'
     seg_h264_10bit         = '10-bit H.264 is not supported by --segments'
+    seg_max_side           = '--segments does not support sizes beyond the GPU encoder limit ({0} stops at {1} px on the longer side, and this video is {2}x{3}). Restore the whole video instead of ranges'
     seg_h264_profile       = 'H.264 profile {0} is not supported by --segments — supported: {1}'
     seg_vfr                = '--segments requires CFR. r_frame_rate and avg_frame_rate differ by {0:0.###}% (tolerance 0.1%)'
     seg_ext                = '--segments only writes {0} containers. The input extension is {1}, so specify the output extension explicitly'
@@ -577,6 +583,10 @@ $JasnaSpecs = @{
     ShortStartLost = $false
     # duration がストリームにもコンテナにも無いとメタデータ読み取りで KeyError になるか (0.12.4 で解消)
     DurationKeyError = $true
+    # インターレース素材の WARN の文面。0.13.0 で --deinterlace (既定 off) が追加された
+    InterlaceKey  = "jasna_interlace"
+    # --segments が拒否する入力の長辺の上限 (入力コーデック別)。0.13.0 で追加。$null は制限なし
+    SegMaxSide    = $null
   }
   "0.8.1" = @{
     HwCodecs      = @("h264", "hevc", "vp9", "av1")
@@ -604,6 +614,8 @@ $JasnaSpecs = @{
     # 0.8.1 以降で共通 (movenc の edit list 計算による。実測は 0.12.1 の hevc/h264: 0.033s で発生、0.034s 以上は保持)
     ShortStartLost = $true
     DurationKeyError = $true
+    InterlaceKey  = "jasna_interlace"
+    SegMaxSide    = $null
   }
 }
 # 0.9.1: 入力に関わる仕様は 0.8.1 と同一のため同じテーブルを共有する (v0.8.1..v0.9.1 のソース比較による)。
@@ -646,6 +658,15 @@ $JasnaSpecs["0.12.2"].SegRequiresCfr = $false
 # フレーム数 (nb_frames → OpenCV → ffprobe -count_packets) / 平均フレームレートで算出するため KeyError にならない
 $JasnaSpecs["0.12.4"] = $JasnaSpecs["0.12.2"].Clone()
 $JasnaSpecs["0.12.4"].DurationKeyError = $false
+# 0.13.0: 通常経路の入力の可否は 0.12.4 と同一。変わったのは次の 2 点
+#   - --deinterlace off|fast|double が追加された (e5298d14, 65d9b0bb)。既定は off (0b0f4cd6) なので WARN は維持し、
+#     文面でオプションを案内する。jasna 側の検出は field_order ではなく実画像 (idet + コーミング判定) で、
+#     高さ 1088 超は検査されない (probe.py の restoration_metadata)
+#   - splice.py の validate_smart_render: 長辺が GPU エンコーダの上限 (encoder_settings.GPU_MAX_SIDE) を超える
+#     入力を拒否する (b9f56c03, 6a7fa9d4)。CPU エンコーダ指定時は通るが範囲を切り出せず全体再エンコードになる
+$JasnaSpecs["0.13.0"] = $JasnaSpecs["0.12.4"].Clone()
+$JasnaSpecs["0.13.0"].InterlaceKey = "jasna_interlace_optin"
+$JasnaSpecs["0.13.0"].SegMaxSide = @{ h264 = 4096; hevc = 8192; av1 = 8192 }
 $JasnaSpec = $JasnaSpecs[$JasnaVersion]
 
 # jasna 0.10.0 以降で出力コンテナが対応しないとスキップされうるビットマップ字幕
@@ -909,9 +930,9 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
     Add-JasnaFinding $r "WARN" ((T 'jasna_hdr') -f $colorTrc) "color_convert"
   }
 
-  # インターレース。jasna 側でデインターレースされない
+  # インターレース。jasna 側でデインターレースされない (0.13.0 以降は --deinterlace で可能だが既定は off)
   if ($fieldOrder -and $fieldOrder -notin @("progressive", "unknown")) {
-    Add-JasnaFinding $r "WARN" ((T 'jasna_interlace') -f $fieldOrder) "interlace"
+    Add-JasnaFinding $r "WARN" ((T $JasnaSpec.InterlaceKey) -f $fieldOrder) "interlace"
   }
 
   # クロマ / ビット深度。$pixFmt は "?" に既定されるため生の値を見る
@@ -979,7 +1000,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
 
   # --segments の厳格ゲート (opt-in。0.7.2 には --segments 自体が無いので不活性)
   if ($Segments -and $JasnaSpec.HasSegments) {
-    Test-JasnaSegments $r $File $codec $vStream.pix_fmt $fieldOrder $vProfile $bitDepth $fps $avgFps $startTime $duration
+    Test-JasnaSegments $r $File $codec $vStream.pix_fmt $fieldOrder $vProfile $bitDepth $fps $avgFps $startTime $duration $width $height
   }
 
   # --- lada-ex: time_base ---
@@ -1179,7 +1200,7 @@ function Invoke-AudioPacketScan($Result, [string]$FilePath) {
 # インターレースのときの実フレームのサンプリングのみ
 function Test-JasnaSegments($Result, $File, [string]$Codec, [string]$PixFmt,
                             [string]$FieldOrder, [string]$VProfile, [int]$BitDepth, $Fps, $AvgFps,
-                            $StartTime, [double]$Duration) {
+                            $StartTime, [double]$Duration, [int]$Width = 0, [int]$Height = 0) {
   if ($Codec -notin $SegSmartCodecs) {
     Add-JasnaFinding $Result "FAIL" ((T 'seg_codec') -f $Codec, ($SegSmartCodecs -join "/")) "jasna_reencode"
   }
@@ -1206,6 +1227,13 @@ function Test-JasnaSegments($Result, $File, [string]$Codec, [string]$PixFmt,
     # ffprobe は "High" / "Constrained Baseline" と返すため小文字化して比較する
     if ($VProfile -and $VProfile.ToLower() -notin $SegH264Profiles) {
       Add-JasnaFinding $Result "FAIL" ((T 'seg_h264_profile') -f $VProfile, ($SegH264Profiles -join "/")) "jasna_reencode"
+    }
+  }
+  # 0.13.0 以降: 長辺が GPU エンコーダの上限を超えると拒否される (GPU エンコーダ前提。ベンダーは問わない)
+  if ($JasnaSpec.SegMaxSide -and $JasnaSpec.SegMaxSide.ContainsKey($Codec)) {
+    $maxSide = $JasnaSpec.SegMaxSide[$Codec]
+    if ([math]::Max($Width, $Height) -gt $maxSide) {
+      Add-JasnaFinding $Result "FAIL" ((T 'seg_max_side') -f $Codec, $maxSide, $Width, $Height)
     }
   }
   # 0.12.1 以前は CFR 必須。共通の VFR 検出 (1%) より厳しい 0.1% なので両方出ることがある
