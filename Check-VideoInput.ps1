@@ -48,12 +48,14 @@
 #     0.11.1: start_pts 欠落を 0 として扱うようになり、GUI プレビューの TypeError が解消
 #     0.12.1: --segments は field_order がインターレースでも、サンプリングした実フレームが
 #             プログレッシブなら通す。start_pts より前の非表示フレーム (途中 GOP カット) は捨てる
-#     0.12.2: --segments の CFR 要求が無くなり VFR も通す。既定の判定基準はこのバージョン
+#     0.12.2: --segments の CFR 要求が無くなり VFR も通す
+#     0.12.4: duration が無くてもパケット数とフレームレートから算出して処理する (KeyError にならない)。
+#             既定の判定基準はこのバージョン
 #     0.8.1+ : 映像の start_time が 0 より大きく 1 フレーム以内だと、mp4 出力で映像だけが 0 秒開始になり
 #             コピーされた音声がその分遅れる (movenc の edit list 計算による。B フレーム入り mp4 を
 #             ffmpeg 既定のまま mkv に remux すると全ストリームが 1 フレーム遅れてこの条件に当たる)
 #     共通    : 未知の color_space タグは黙って BT.709 に読み替えられる (例外にはならず色がずれる)。
-#             duration がストリームにもコンテナにも無いとメタデータ読み取りで KeyError
+#             duration がストリームにもコンテナにも無いとメタデータ読み取りで KeyError (0.12.3 以前)
 
 [CmdletBinding(DefaultParameterSetName="Check")]
 param(
@@ -68,8 +70,8 @@ param(
 
   # 判定基準とする jasna のバージョン。0.8.1 でメディア層が PyAV に移行し制約が大きく変わった。
   # -Target が jasna / both のときのみ意味を持つ
-  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1", "0.12.2")]
-  [string]$JasnaVersion = "0.12.2",
+  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1", "0.12.2", "0.12.4")]
+  [string]$JasnaVersion = "0.12.4",
 
   # jasna の --segments (スマートレンダリング) 使用を前提に厳格な追加チェックを行う (0.8.1 以降)
   [switch]$Segments,
@@ -97,7 +99,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ツールのバージョン。リリースごとに更新する (README.md / README.en.md のバージョン行も同時に更新すること)
-$ToolVersion = "1.7.0"
+$ToolVersion = "1.8.0"
 
 # -Version: ffprobe/ffmpeg の検出より前に処理する (ツール未導入でも表示できるように)
 if ($Version) {
@@ -126,6 +128,7 @@ $Strings = @{
     meta_audio_label       = '音声'
     fps_fail               = 'フレームレートが取得できません (r_frame_rate={0})'
     duration_fail          = 'duration が取得できません (コンテナのインデックス欠落の可能性)。lada-ex / jasna ともメタデータ読み取り時に KeyError で停止する'
+    duration_fail_lada     = 'duration が取得できません (コンテナのインデックス欠落の可能性)。lada-ex はメタデータ読み取り時に KeyError で停止する'
     resolution_fail        = '解像度が取得できません'
     vfr_detect             = 'VFR (可変フレームレート) の可能性: r_frame_rate={0:0.###} と avg_frame_rate={1:0.###} が不一致'
     interlace_detect       = 'インターレース素材 (field_order={0})。検出/復元精度が落ちるためデインターレース推奨'
@@ -311,6 +314,7 @@ $Strings = @{
     meta_audio_label       = 'audio'
     fps_fail               = 'Cannot determine frame rate (r_frame_rate={0})'
     duration_fail          = 'Cannot determine duration (container index may be missing). Both lada-ex and jasna abort with a KeyError while reading metadata'
+    duration_fail_lada     = 'Cannot determine duration (container index may be missing). lada-ex aborts with a KeyError while reading metadata'
     resolution_fail        = 'Cannot determine resolution'
     vfr_detect             = 'Possible VFR (variable frame rate): r_frame_rate={0:0.###} and avg_frame_rate={1:0.###} differ'
     interlace_detect       = 'Interlaced source (field_order={0}). Deinterlacing recommended; detection/restoration accuracy drops otherwise'
@@ -571,6 +575,8 @@ $JasnaSpecs = @{
     DropsLeadIn   = $false
     # 映像の 1 フレーム以内の開始遅延を mp4 出力で落とすか。0.7.2 は ffmpeg サブプロセスで mkv に mux するため対象外
     ShortStartLost = $false
+    # duration がストリームにもコンテナにも無いとメタデータ読み取りで KeyError になるか (0.12.4 で解消)
+    DurationKeyError = $true
   }
   "0.8.1" = @{
     HwCodecs      = @("h264", "hevc", "vp9", "av1")
@@ -597,6 +603,7 @@ $JasnaSpecs = @{
     # フレームの pts を元の時刻のまま NVENC (bf=4, b_ref_mode=middle) に渡し PyAV で mp4 に mux する構造は
     # 0.8.1 以降で共通 (movenc の edit list 計算による。実測は 0.12.1 の hevc/h264: 0.033s で発生、0.034s 以上は保持)
     ShortStartLost = $true
+    DurationKeyError = $true
   }
 }
 # 0.9.1: 入力に関わる仕様は 0.8.1 と同一のため同じテーブルを共有する (v0.8.1..v0.9.1 のソース比較による)。
@@ -634,6 +641,11 @@ $JasnaSpecs["0.12.1"].DropsLeadIn = $true
 # r_frame_rate から平均フレームレート (probe.py の mean_fps) に変わった
 $JasnaSpecs["0.12.2"] = $JasnaSpecs["0.12.1"].Clone()
 $JasnaSpecs["0.12.2"].SegRequiresCfr = $false
+# 0.12.4: 入力の可否は 0.12.2 と同一 (0.12.3 も 0.12.2 と同一)。変わったのは duration 欠落の扱いのみ (4b5dd67b)。
+# probe.py が duration をストリーム → コンテナの順で探し、どちらにも無ければ
+# フレーム数 (nb_frames → OpenCV → ffprobe -count_packets) / 平均フレームレートで算出するため KeyError にならない
+$JasnaSpecs["0.12.4"] = $JasnaSpecs["0.12.2"].Clone()
+$JasnaSpecs["0.12.4"].DurationKeyError = $false
 $JasnaSpec = $JasnaSpecs[$JasnaVersion]
 
 # jasna 0.10.0 以降で出力コンテナが対応しないとスキップされうるビットマップ字幕
@@ -815,9 +827,14 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
   if (-not $fps -or $fps -le 0) {
     Add-Finding $r "FAIL" "common" ((T 'fps_fail') -f $vStream.r_frame_rate) "remux"
   }
-  # lada-ex / jasna とも json_video_format['duration'] を直接参照するため、欠落は KeyError で停止 = FAIL
+  # lada-ex は json_video_format['duration'] を直接参照するため、欠落は KeyError で停止 = FAIL。
+  # jasna も 0.12.3 以前は同じ (common)。0.12.4 以降はパケット数から算出して処理するため lada-ex のみの FAIL
   if ($duration -le 0) {
-    Add-Finding $r "FAIL" "common" (T 'duration_fail') "remux"
+    if ($JasnaSpec.DurationKeyError) {
+      Add-Finding $r "FAIL" "common" (T 'duration_fail') "remux"
+    } else {
+      Add-Finding $r "FAIL" "lada" (T 'duration_fail_lada') "remux"
+    }
   }
   if ($width -le 0 -or $height -le 0) {
     Add-Finding $r "FAIL" "common" (T 'resolution_fail')
