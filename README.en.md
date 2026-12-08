@@ -1,12 +1,12 @@
-# Check-VideoInput for lada-ex / jasna
+# Check-VideoInput for lada-ex / jasna / kukkiri
 
 [日本語](README.md) | **English**
 
-Version: 1.9.0
+Version: 2.0.0
 
-A PowerShell tool that inspects videos before you feed them to [lada-ex](https://codeberg.org/comman/lada-ex) / [jasna](https://github.com/Kruk2/jasna).
+A PowerShell tool that inspects videos before you feed them to [lada-ex](https://codeberg.org/comman/lada-ex) / [jasna](https://github.com/Kruk2/jasna) / [kukkiri](https://github.com/treehog2/kukkiri).
 
-It uses ffprobe / ffmpeg to examine a video's metadata, PTS/DTS, and bitstream, checking whether it matches both tools' requirements (container / codec / color space) and whether the PTS is broken (missing, negative, duplicate, going backward, or with large gaps). When a problem is found, it explains the cause and presents a **ready-to-copy-and-paste ffmpeg repair command**. (It can also write the repair commands out to a file, and save the inspection results as a log.)
+It uses ffprobe / ffmpeg to examine a video's metadata, PTS/DTS, and bitstream, checking whether it matches each tool's requirements (container / codec / color space) and whether the PTS is broken (missing, negative, duplicate, going backward, or with large gaps). When a problem is found, it explains the cause and presents a **ready-to-copy-and-paste ffmpeg repair command**. (It can also write the repair commands out to a file, and save the inspection results as a log.)
 
 The goal is to catch videos that fail to process, end up out of sync, or have wrong colors — before you run the actual processing.
 
@@ -14,7 +14,7 @@ The goal is to catch videos that fail to process, end up out of sync, or have wr
 
 ## When to use it
 
-- A video stops with an error when fed into lada-ex / jasna
+- A video stops with an error when fed into lada-ex / jasna / kukkiri
 - Processing succeeded, but audio and video are out of sync / colors look wrong
 - You want to find the problematic files first, before processing a large batch
 
@@ -93,8 +93,8 @@ git clone https://github.com/sh202603/lada-jasna-input-check.git
 
 ### Reading the results
 
-- **Verdict "OK"** … You can feed it to lada-ex / jasna as-is.
-- **Verdict "WARN"** … It can be processed, but there are risks such as slowdown or audio desync. If it concerns you, run the repair command shown.
+- **Verdict "OK"** … You can feed it to lada-ex / jasna / kukkiri as-is.
+- **Verdict "WARN"** … It can be processed, but there are risks such as slowdown, audio desync, or quality loss from an automatic conversion beforehand. If it concerns you, run the repair command shown.
 - **Verdict "NG"** … A problem was found that does not match the requirements, or the file may be broken. It will not necessarily fail, and if the issue is minor it may pass as-is. However, it may fail partway through, or the processed video may stutter / be out of sync / have wrong colors. To process it with confidence, we recommend fixing it with the shown repair command before feeding it in.
 
 To inspect an entire folder at once, specify a folder path instead of a file path (add `-Recurse` to include subfolders).
@@ -148,9 +148,9 @@ This wrapper works as follows.
 | Parameter | Values | Default | Description |
 |---|---|---|---|
 | `-Path` (position 0, required) | file or folder | — | Specifying a folder inspects all videos with target extensions at once |
-| `-Target` | `lada` / `jasna` / `both` | `both` | The tool to judge against. Affects the verdict line, fixes, and exit code |
+| `-Target` | `lada` / `jasna` / `kukkiri` / `both` / `all` | `all` | The tool to judge against. Affects the verdict line, fixes, and exit code. `both` means lada-ex and jasna; `all` means all three (2.0.0 changed the default from `both` to `all`; pass `-Target both` for the same results as 1.x) |
 | `-Level` | `quick` / `standard` / `full` | `standard` | Inspection depth (see table below) |
-| `-JasnaVersion` | `0.7.2` / `0.8.1` / `0.9.1` / `0.10.0` / `0.11.1` / `0.12.1` / `0.12.2` / `0.12.4` / `0.13.0` | `0.13.0` | The jasna version to judge against. jasna 0.8.1 moved its media layer to PyAV, which changed the input constraints substantially (from 0.9.1 on, whether an input is accepted is the same as in 0.8.1; later versions changed only how extra streams, `start_pts`, the `--segments` interlace check and CFR requirement, hidden lead-in frames, and a missing `duration` are handled, plus the new `--deinterlace` option and the `--segments` size limit). Only meaningful when `-Target` is `jasna` or `both` |
+| `-JasnaVersion` | `0.7.2` / `0.8.1` / `0.9.1` / `0.10.0` / `0.11.1` / `0.12.1` / `0.12.2` / `0.12.4` / `0.13.0` | `0.13.0` | The jasna version to judge against. jasna 0.8.1 moved its media layer to PyAV, which changed the input constraints substantially (from 0.9.1 on, whether an input is accepted is the same as in 0.8.1; later versions changed only how extra streams, `start_pts`, the `--segments` interlace check and CFR requirement, hidden lead-in frames, and a missing `duration` are handled, plus the new `--deinterlace` option and the `--segments` size limit). Only meaningful when `-Target` is `jasna`, `both` or `all` |
 | `-Segments` | switch | off | Adds the stricter checks that apply when jasna's `--segments` (smart rendering) is used. Active on 0.8.1 and later; a no-op on 0.7.2 |
 | `-Lang` | `ja` / `en` / `auto` | `auto` | Display language. `auto` shows Japanese if the OS culture is Japanese, otherwise English (the verdict and exit code are language-independent) |
 | `-Recurse` | switch | off | Also include subdirectories of the folder |
@@ -194,7 +194,7 @@ The results shown on screen are gone once the window is closed. Adding `-LogFile
 | `-LogFile <path>` | The whole run in the single file you specify (relative paths are resolved against the current directory) | The usual choice. Even a folder scan produces just one file |
 | `-LogFile auto` | `<video name>.check.txt` in the same folder as each video (e.g. `sample.mp4` → `sample.mp4.check.txt`) | When you want the result to travel with the video. Produces one text file per video |
 
-- The log starts with the tool version, generation time, and inspection settings (`-Target` / `-Level` / jasna spec version). With `-LogFile <path>` the exit code is recorded at the end as well.
+- The log starts with the tool version, generation time, and inspection settings (`-Target` / `-Level` / jasna and kukkiri spec versions). With `-LogFile <path>` the exit code is recorded at the end as well.
 - **The log is flushed after each inspected file.** Even if a long run (e.g. a folder scan with `-Level full`) is interrupted or the window is closed, the results up to that point remain in the log.
 - Re-running with the same output path **overwrites** the log (it does not append).
 - `auto` writes `<video name>.check.txt`, not `<video name>.txt`, so that an existing `.txt` with the same name as the video (subtitles, notes) is never overwritten.
@@ -250,9 +250,11 @@ This is the set of extensions picked up by lada-ex's folder scan (see below) plu
 | 9 | First packet PTS is N/A (the broken-AVI pattern) | FAIL | genpts |
 | 10 | Cannot read the first packet | FAIL | remux |
 
+> Items 5, 7, 8 and 9 are judged for lada-ex / jasna only and do not apply to kukkiri (kukkiri processes sources without a duration or PTS, and compensates VFR by repeating frames; interlacing is reported as a separate kukkiri item). When kukkiri is among the targets, these lines carry the label `(lada-ex / jasna)`.
+
 ### Added in standard (full packet scan)
 
-Parses the pts/dts of every packet in the video stream via a CSV stream.
+Parses the pts/dts of every packet in the video stream via a CSV stream. The items in this section are judged for lada-ex / jasna only (kukkiri restamps the video from 0s at a constant frame rate, so it also processes sources with missing or negative PTS; duplicate PTS and backward DTS were not measured with kukkiri).
 
 | Item | Verdict | Rationale |
 |---|---|---|
@@ -339,6 +341,37 @@ jasna's `--segments` (smart rendering) is far stricter than the normal path, and
 
 0.7.2 has no `--segments` at all, so combining `-Segments` with `-JasnaVersion 0.7.2` adds nothing. The gates are identical from 0.8.1 through 0.11.1; 0.12.1 changed the interlace check, 0.12.2 dropped the CFR requirement, and 0.13.0 added the frame-size limit (0.10.0 made `--segments` available on AMD GPUs (AMF), but the AMD-only handling of H.264 with 4 or more consecutive B-frames — rejected in 0.10.0, a full re-encode of the whole video from 0.11.1 on — is not checked, because the tool cannot know the GPU vendor. The AMD-only minimum frame size added in 0.12.1 (the AMF encoder rejects frames smaller than 96x38 for H.264, 384x128 for HEVC, 320x128 for AV1) is not checked for the same reason).
 
+### kukkiri-specific judgments
+
+The criteria are based on the [kukkiri](https://github.com/treehog2/kukkiri) 0.15.5 source and on measurements with 0.15.4 (input handling did not change between 0.15.4 and 0.15.5). There is no version switch.
+
+kukkiri rejects almost no input. Anything its GPU decoder cannot read directly is converted to MP4 before restoring, and AVIs without PTS, mkv files without a duration, negative PTS and mp4 files cut in the middle of a GOP are all processed as they are (each measured). The kukkiri judgments are therefore mostly WARNs that **announce silent conversions, lost quality or information, and audio desync**. Of the items common to lada-ex / jasna, only these apply to kukkiri as well: zero file size, ffprobe parse failure, no video stream, unknown frame rate, unknown resolution, unreadable first packet, and decode errors.
+
+| Item | Verdict | Basis |
+|---|---|---|
+| Container other than mp4 / mov | WARN | Remuxed to MP4 in the temp folder before restoring (lossless). Needs about the file's size in free space, plus time |
+| Video other than h264 (`yuv420p` / `yuvj420p`) or hevc (`yuv420p` / `yuvj420p` / `yuv420p10le`) | WARN | Re-encoded to 8-bit 4:2:0 H.264 (HEVC above 4096 px on the longer side) before restoring (NVENC QP16, libx264 on failure). With the restore's own encode the output is two generations down |
+| Field-coded H.264 (PAFF) | WARN | The GPU decoder cannot read it, so it is re-encoded as above. Detected the way kukkiri does it (more than 1.5 packets per frame in the first 2 seconds). Based on the source only; not measured |
+| Odd width or height | WARN | After the re-encode above, the output has even dimensions (measured: 641x361 → 642x362, with the pixel aspect ratio adjusted to keep the display size). Processing does not stop |
+| Audio other than aac / mp3 / ac3 / eac3 | WARN | If any track is affected, every audio track is re-encoded to AAC 192 kbps |
+| Bit depth above 8 | WARN | The output is always an 8-bit 4:2:0 mp4 (H.264, or HEVC on request) |
+| HDR (`color_transfer` is `smpte2084` / `arib-std-b67`) | WARN | No tone mapping; the output is 8-bit and carries no color tags |
+| Subtitles / data / attachments / extra video streams | WARN | The output keeps one video stream, all audio streams and chapters. Global metadata such as the title is lost as well |
+| Longer side above 4096 px | WARN | Downscaled to 4096 px on the longer side unless `--vr` is given (based on the source only) |
+| Video starts later than the container (by more than the larger of one frame and 40 ms) | WARN | The video is restamped from 0s while the audio is placed relative to the container start, so the video runs ahead of the audio by that difference (measured with 0.1 s and 0.5 s delays). Sources whose audio starts later are kept as they are |
+| `r_frame_rate` more than 1.5x `avg_frame_rate` | WARN | The declared rate is ignored and the video is restamped at about the average (measured: a source declaring 30 fps with a 7.5 fps average came out at 7.5 fps). This evens out the motion timing |
+| Interlaced | WARN | There is no deinterlacer; combing is baked into a progressive output |
+| Extension outside the folder scan | WARN | A folder scan picks up `.mp4 .mkv .mov .avi .wmv .ts .m2ts .mpg .mpeg .m4v .webm .flv`. Passing the file individually still works (detected only for folder input) |
+| File name contains `.kukkiri` | WARN | A folder scan treats it as kukkiri's own output and skips it (detected only for folder input) |
+
+kukkiri handles the following by itself, so they are not reported.
+
+- **Ordinary VFR**: when more than 0.5 seconds' worth of frames is missing, frames are repeated to match the original timing (measured on a 20-second source: 540 frames → 600 frames, audio sync kept). A shortfall of 0.5 seconds or less is not filled, and the video ends up shorter by that much.
+- **Color space and range**: converted to limited-range BT.709 according to the input's tags (measured with an HD source tagged BT.601 and a full-range source). The output carries no color tags.
+- **Non-ASCII file names**: processed as they are (measured with a Japanese name).
+
+This tool's repair commands write `.mkv`, so feeding a repaired file to kukkiri raises the "container other than mp4 / mov" WARN. That remux is lossless and kukkiri does it automatically.
+
 ---
 
 ## Example output
@@ -346,14 +379,15 @@ jasna's `--segments` (smart rendering) is far stricter than the normal path, and
 Each file is shown like this.
 
 ```
-Checking 1 file(s) / Target=both / Level=quick
+Checking 1 file(s) / Target=all / Level=quick
 jasna spec version: 0.13.0
+kukkiri spec version: 0.15.5
 
 === sample.mp4 ===
   Metadata: mp4 / h264 / 1921x1080 / yuv420p / 29.97fps / 0:12:34 / audio: aac
   [WARN] (lada-ex) Negative start PTS (first_pts=-2002). ...
   [FAIL] (jasna 0.13.0) Odd width or height (1921x1080). jasna requires even dimensions for NV12 conversion ...
-  Verdict: lada-ex → WARN / jasna 0.13.0 → NG
+  Verdict: lada-ex → WARN / jasna 0.13.0 → NG / kukkiri → OK
 
   --- Fixes ---
   [PTS problem] Regenerate PTS and remux to mkv (lossless, fast):
@@ -361,8 +395,8 @@ jasna spec version: 0.13.0
 ```
 
 - The verdict is `NG` if there is any FAIL, `WARN` if WARN only, and `OK` if nothing.
-- Scope labels are not added to common items; tool-specific items get `(lada-ex)` / `(jasna <version>)`. Since jasna's criteria depend on the version, the label and the verdict line both show which version was used.
-- When multiple files are inspected, a summary is shown at the end (one line per file with the lada-ex / jasna verdicts, file name, and main problem). Verdicts are color-coded: NG=red / WARN=yellow / OK=green.
+- Scope labels are not added to items that apply to every tool; tool-specific items get `(lada-ex)` / `(jasna <version>)` / `(kukkiri)`. Items that apply to both lada-ex and jasna but not to kukkiri get `(lada-ex / jasna)`, only when kukkiri is among the targets. Since jasna's criteria depend on the version, the label and the verdict line both show which version was used.
+- When multiple files are inspected, a summary is shown at the end (one line per file with each tool's verdict, file name, and main problem). Verdicts are color-coded: NG=red / WARN=yellow / OK=green.
 - Repair commands are generated with the real file paths, and the output is `<original name>_<suffix>.mkv` (in the same folder).
 
 ---
@@ -406,7 +440,8 @@ Note that repair commands that copy all streams with `-map 0` also use `-map -0:
 - The standard full-packet scan does not decode, so it cannot detect image corruption (bitstream corruption). To detect it, use the full level.
 - It does not validate the resolution / aspect ratio of VR material (VR180/VR360/TAB) (lada-ex has no such validation logic either).
 - Beyond showing the codec name, audio is only checked at `standard` and above for packets that have neither PTS nor DTS (jasna drops those). Container-incompatible audio is re-encoded to AAC by jasna automatically, so no pre-check is needed.
-- The judgment criteria are based on lada-ex / jasna's requirements at the time of investigation. When the tools' specs change, the constants at the top of the script need review (for jasna, the version-keyed `$JasnaSpecs` table).
+- The judgment criteria are based on the requirements of lada-ex / jasna / kukkiri at the time of investigation. When the tools' specs change, the constants at the top of the script need review (for jasna, the version-keyed `$JasnaSpecs` table; for kukkiri, `$KukkiriSpec`).
+- kukkiri has a single set of criteria, for 0.15.5. Running out of GPU memory (4K, 8K, VR, kiyo-ltx), files skipped because no mosaic is found, the section re-encode done for `--start` / `--duration`, and kiyo-ltx halving the frame rate of sources above 30 fps depend on the GPU or the options and are not checked.
 - `-JasnaVersion` only offers the versions that have been investigated (0.7.2 / 0.8.1 / 0.9.1 / 0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0). For other versions, pick whichever behaves most closely (0.9.1 for any 0.9.x, 0.10.0 for 0.10.x, 0.11.1 for 0.11.x, 0.12.2 for 0.12.2 and 0.12.3, 0.12.4 for any later 0.12.x, 0.13.0 for any 0.13.x).
 
 ---

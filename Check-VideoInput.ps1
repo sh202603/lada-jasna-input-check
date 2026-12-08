@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
-# Check-VideoInput.ps1 — lada-ex / jasna 入力ファイル事前チェッカー
+# Check-VideoInput.ps1 — lada-ex / jasna / kukkiri 入力ファイル事前チェッカー
 #
-# lada-ex / jasna に投入する前に、入力動画が両ツールの仕様に合っているか、
+# lada-ex / jasna / kukkiri に投入する前に、入力動画が各ツールの仕様に合っているか、
 # PTS などの壊れが無いかを ffprobe/ffmpeg で検査する。問題があれば
 # 原因と具体的な修復コマンド (コピペ実行可能) を提示する。
 #
@@ -58,20 +58,26 @@
 #             ffmpeg 既定のまま mkv に remux すると全ストリームが 1 フレーム遅れてこの条件に当たる)
 #     共通    : 未知の color_space タグは黙って BT.709 に読み替えられる (例外にはならず色がずれる)。
 #             duration がストリームにもコンテナにも無いとメタデータ読み取りで KeyError (0.12.3 以前)
+#   kukkiri : 0.15.5 (ソース調査 + 0.15.4 での実測。0.15.4 → 0.15.5 は入力の扱いに差分なし)。
+#             入力を拒否することはほぼ無く、GPU デコーダが直接読めない入力 (mp4/mov 以外のコンテナ、
+#             h264/hevc の 8bit 4:2:0 (hevc は 10bit も可) 以外の映像、aac/mp3/ac3/eac3 以外の音声) は
+#             処理前に自動で remux / 再エンコードされる。出力は常に 8bit 4:2:0 の mp4 で、映像は 0 秒から
+#             固定フレームレートで打ち直される。判定は「黙って起きる変換・劣化・同期ずれ」の予告が中心
 
 [CmdletBinding(DefaultParameterSetName="Check")]
 param(
   [Parameter(ParameterSetName="Check", Mandatory=$true, Position=0)]
   [string]$Path,
 
-  [ValidateSet("lada", "jasna", "both")]
-  [string]$Target = "both",
+  # 判定の基準とするツール。both は lada + jasna (1.x の既定)、all は 3 ツールすべて
+  [ValidateSet("lada", "jasna", "kukkiri", "both", "all")]
+  [string]$Target = "all",
 
   [ValidateSet("quick", "standard", "full")]
   [string]$Level = "standard",
 
   # 判定基準とする jasna のバージョン。0.8.1 でメディア層が PyAV に移行し制約が大きく変わった。
-  # -Target が jasna / both のときのみ意味を持つ
+  # -Target が jasna / both / all のときのみ意味を持つ
   [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1", "0.12.2", "0.12.4", "0.13.0")]
   [string]$JasnaVersion = "0.13.0",
 
@@ -101,7 +107,14 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ツールのバージョン。リリースごとに更新する (README.md / README.en.md のバージョン行も同時に更新すること)
-$ToolVersion = "1.9.0"
+$ToolVersion = "2.0.0"
+
+# -Target を対象ツールの一覧に展開する。以降の分岐は $Target ではなくこの一覧で行う
+$Targets = switch ($Target) {
+  "both"  { @("lada", "jasna") }
+  "all"   { @("lada", "jasna", "kukkiri") }
+  default { @($Target) }
+}
 
 # -Version: ffprobe/ffmpeg の検出より前に処理する (ツール未導入でも表示できるように)
 if ($Version) {
@@ -190,6 +203,21 @@ $Strings = @{
     pktscan_fps_mismatch   = 'ヘッダの avg_frame_rate={0:0.###} と実測 FPS (パケット数/duration)={1:0.###} が 0.05 以上ずれている。lada-ex はヘッダを信用せず実測 FPS に置き換えて処理する (出力の fps が変わりうる)'
     pktscan_duration_corrupt = '実測 FPS (パケット {0} 個 / duration {1:0.##}s) が 120 を超えてヘッダ FPS {2:0.###} と矛盾する。lada-ex は duration を破損とみなし {3:0.##}s に補正して処理する'
     decode_error           = 'デコードエラー {0} 件 (ビットストリーム破損): {1}'
+    kukkiri_remux          = 'コンテナ ({0}) は kukkiri の GPU デコーダが直接読めない (読めるのは mp4/mov)。処理前に一時フォルダへ MP4 として自動 remux される (無劣化。元ファイルと同程度の空き容量と時間が必要)'
+    kukkiri_reencode       = '映像 ({0} / {1}) は kukkiri の GPU デコーダが直接読めない (読めるのは h264 の yuv420p/yuvj420p と hevc の yuv420p/yuvj420p/yuv420p10le)。処理前に 8bit 4:2:0 の {2} へ自動で再エンコードされ、復元時のエンコードと合わせて 2 世代の劣化になる'
+    kukkiri_field_coded    = 'H.264 がフィールド単位で符号化されている (PAFF)。kukkiri の GPU デコーダが直接読めないため、処理前に自動で再エンコードされる (デインターレースはされず、2 世代の劣化になる)'
+    kukkiri_audio_reencode = '音声 ({0}) は kukkiri の mp4 出力へコピーできない (コピーできるのは aac/mp3/ac3/eac3)。1 本でも該当すると全音声トラックが AAC 192 kbps に再エンコードされる'
+    kukkiri_bitdepth       = '{0}bit 素材 (pix_fmt={1})。kukkiri の出力は常に 8bit 4:2:0'
+    kukkiri_hdr            = 'HDR 素材 (color_trc={0})。kukkiri はトーンマップを行わず、8bit・色タグ無しで出力するため、HDR として再生されず明るさと色が変わる'
+    kukkiri_streams_lost   = '{0}は kukkiri の出力に引き継がれない (出力に入るのは映像 1 本・全音声・チャプターのみ。タイトル等のグローバルメタデータも失われる)'
+    kukkiri_stream_video   = '2 本目以降の映像 {0} 本'
+    kukkiri_max_side       = '長辺が 4096 px を超える ({0}x{1})。--vr を付けない限り、kukkiri は長辺 4096 px に縮小して出力する'
+    kukkiri_video_delay    = '映像がコンテナの開始より {0:0.###}s 遅れて始まる。kukkiri は映像を 0 秒から打ち直し、音声はコンテナの開始を基準に置くため、出力では映像が音声より約 {1} ms 早まる'
+    kukkiri_fps_restamp    = 'r_frame_rate={0:0.###} が平均フレームレート {1:0.###} の 1.5 倍を超える。kukkiri は宣言値を使わず平均値に近いフレームレートで打ち直すため、動きのタイミングが均される'
+    kukkiri_interlace      = 'インターレース素材 (field_order={0})。kukkiri はデインターレースを行わず、櫛状ノイズがプログレッシブの映像として焼き込まれる。検出精度も落ちる'
+    kukkiri_odd_dims       = '幅または高さが奇数 ({0}x{1})。kukkiri の出力は偶数の解像度になり、画素の縦横比で表示サイズを合わせる (実測: 641x361 → 642x362)'
+    kukkiri_ext_folder     = '拡張子 {0} は kukkiri のフォルダ走査対象 ({1}) 外。ファイルを個別に指定すれば処理できる'
+    kukkiri_name_skipped   = 'ファイル名に ".kukkiri" を含むため、kukkiri のフォルダ走査では自身の出力とみなされ除外される。ファイルを個別に指定すれば処理できる'
 
     # --- 修復コマンド ---
     fix_genpts = @'
@@ -279,9 +307,13 @@ $Strings = @{
     scan_target    = 'チェック対象: {0} ファイル / Target={1} / Level={2}'
     scope_lada     = '(lada-ex) '
     scope_jasna    = '(jasna {0}) '
+    scope_kukkiri  = '(kukkiri) '
+    scope_lada_jasna = '(lada-ex / jasna) '
     label_lada     = 'lada-ex'
     label_jasna    = 'jasna {0}'
+    label_kukkiri  = 'kukkiri'
     scan_jasna_spec = 'jasna 仕様バージョン: {0}{1}'
+    scan_kukkiri_spec = 'kukkiri 仕様バージョン: {0}'
     segments_suffix = ' (--segments チェック有効)'
 
     # --- エラー ---
@@ -294,6 +326,7 @@ $Strings = @{
     fixscript_h1      = '# Check-VideoInput 対処コマンド集'
     fixscript_h2      = '# 生成日時: {0} / Target={1} / Level={2}'
     fixscript_h2b     = '# jasna 仕様バージョン: {0}{1}'
+    fixscript_h2c     = '# kukkiri 仕様バージョン: {0}'
     fixscript_h3      = '# 各 ffmpeg 行はそのまま実行可能。# の行は説明/注記。不要な対処は削除してから実行すること'
     fixscript_h4      = '# 同一ファイルに複数の対処がある場合、それぞれ別の出力ファイルを作る。必要なものだけ残すこと'
     fixscript_none    = '# 対処が必要なファイルはありませんでした'
@@ -378,6 +411,21 @@ $Strings = @{
     pktscan_fps_mismatch   = 'Header avg_frame_rate={0:0.###} and measured FPS (packets/duration)={1:0.###} differ by more than 0.05. lada-ex distrusts the header and processes with the measured FPS (the output fps may change)'
     pktscan_duration_corrupt = 'Measured FPS ({0} packets / duration {1:0.##}s) exceeds 120 and contradicts the header FPS {2:0.###}. lada-ex treats the duration as corrupted and corrects it to {3:0.##}s'
     decode_error           = '{0} decode errors (bitstream corruption): {1}'
+    kukkiri_remux          = 'The container ({0}) is not directly readable by kukkiri''s GPU decoder (mp4/mov only). It is remuxed to MP4 in the temp folder before restoring (lossless; needs about the file''s size in free space, plus time)'
+    kukkiri_reencode       = 'The video ({0} / {1}) is not directly readable by kukkiri''s GPU decoder (readable: h264 in yuv420p/yuvj420p, hevc in yuv420p/yuvj420p/yuv420p10le). It is re-encoded to 8-bit 4:2:0 {2} before restoring, so with the restore''s own encode the output is two generations down'
+    kukkiri_field_coded    = 'The H.264 stream is field-coded (PAFF). kukkiri''s GPU decoder cannot read it directly, so it is re-encoded before restoring (not deinterlaced; two generations of loss)'
+    kukkiri_audio_reencode = 'Audio ({0}) cannot be copied into kukkiri''s mp4 output (copyable: aac/mp3/ac3/eac3). If any track is affected, every audio track is re-encoded to AAC 192 kbps'
+    kukkiri_bitdepth       = '{0}-bit source (pix_fmt={1}). kukkiri always writes 8-bit 4:2:0'
+    kukkiri_hdr            = 'HDR source (color_trc={0}). kukkiri performs no tone mapping and writes 8-bit video without color tags, so the output does not play as HDR and its brightness and colors change'
+    kukkiri_streams_lost   = '{0} will not be carried into kukkiri''s output (it keeps one video stream, all audio streams and chapters; global metadata such as the title is lost as well)'
+    kukkiri_stream_video   = '{0} extra video stream(s)'
+    kukkiri_max_side       = 'The longer side exceeds 4096 px ({0}x{1}). Unless --vr is given, kukkiri downscales the output to 4096 px on the longer side'
+    kukkiri_video_delay    = 'The video starts {0:0.###}s after the container start. kukkiri restamps the video from 0s and places the audio relative to the container start, so in the output the video runs about {1} ms ahead of the audio'
+    kukkiri_fps_restamp    = 'r_frame_rate={0:0.###} is more than 1.5x the average frame rate {1:0.###}. kukkiri ignores the declared rate and restamps at about the average, which evens out the motion timing'
+    kukkiri_interlace      = 'Interlaced source (field_order={0}). kukkiri does not deinterlace, so combing is baked into a progressive output, and detection accuracy drops'
+    kukkiri_odd_dims       = 'Odd width or height ({0}x{1}). kukkiri''s output gets even dimensions, with the pixel aspect ratio adjusted to keep the display size (measured: 641x361 → 642x362)'
+    kukkiri_ext_folder     = 'Extension {0} is outside kukkiri''s folder-scan list ({1}). Passing the file individually still works'
+    kukkiri_name_skipped   = 'The file name contains ".kukkiri", so kukkiri''s folder scan treats it as its own output and skips it. Passing the file individually still works'
 
     # --- fix commands ---
     fix_genpts = @'
@@ -467,9 +515,13 @@ $Strings = @{
     scan_target    = 'Checking {0} file(s) / Target={1} / Level={2}'
     scope_lada     = '(lada-ex) '
     scope_jasna    = '(jasna {0}) '
+    scope_kukkiri  = '(kukkiri) '
+    scope_lada_jasna = '(lada-ex / jasna) '
     label_lada     = 'lada-ex'
     label_jasna    = 'jasna {0}'
+    label_kukkiri  = 'kukkiri'
     scan_jasna_spec = 'jasna spec version: {0}{1}'
+    scan_kukkiri_spec = 'kukkiri spec version: {0}'
     segments_suffix = ' (--segments checks enabled)'
 
     # --- errors ---
@@ -482,6 +534,7 @@ $Strings = @{
     fixscript_h1      = '# Check-VideoInput fix command collection'
     fixscript_h2      = '# Generated: {0} / Target={1} / Level={2}'
     fixscript_h2b     = '# jasna spec version: {0}{1}'
+    fixscript_h2c     = '# kukkiri spec version: {0}'
     fixscript_h3      = '# Each ffmpeg line is runnable as-is. Lines starting with # are descriptions/notes. Delete unneeded fixes before running'
     fixscript_h4      = '# When one file has multiple fixes, each produces a separate output file. Keep only the ones you need'
     fixscript_none    = '# No files needed fixing'
@@ -685,6 +738,28 @@ $SegPixFmts      = @("yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le")    
 $SegFieldOrders  = @("unknown", "progressive")                                          # :120-122
 $SegH264Profiles = @("baseline", "constrained baseline", "main", "high")                # :22-27
 
+# --- kukkiri の仕様 (0.15.5。ソース調査 + 0.15.4 での実測) ---
+# バージョン切り替えは設けていない (アプリ内更新で旧版が残りにくい)。差分が出たら jasna と同じく
+# バージョン別テーブルにし、判定本体に分岐を散らさないこと
+$KukkiriSpec = @{
+  Version       = "0.15.5"
+  # GPU デコーダ (PyNvVideoCodec) が直接読めるコンテナ。ffprobe の format_name の要素で判定する
+  # (video_io_gpu.py の GPU_READABLE_CONTAINERS)。これ以外は処理前に MP4 へ remux される
+  Containers    = @("mp4", "mov")
+  # 直接読める映像 (GPU_READABLE_PIX_FMTS)。これ以外は処理前に 8bit 4:2:0 の H.264 へ再エンコードされる
+  PixFmts       = @{ h264 = @("yuv420p", "yuvj420p"); hevc = @("yuv420p", "yuvj420p", "yuv420p10le") }
+  # mp4 出力へコピーできる音声 (MUXABLE_AUDIO)。1 本でも外れると全音声が AAC 192k になる
+  AudioCodecs   = @("aac", "mp3", "ac3", "eac3")
+  # H.264 エンコードの長辺の上限 (video_io.py の ENCODE_MAX_SIDE)。--vr 以外はここまで縮小される
+  MaxSide       = 4096
+  # フォルダ走査の対象拡張子 (cli.py の VIDEO_EXTS)。単一ファイル指定はこの検査を通らない
+  ScanExtensions = @(".mp4", ".mkv", ".mov", ".avi", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg", ".m4v", ".webm", ".flv")
+  # フォルダ走査で自身の出力として除外される名前 (cli.py の OUTPUT_TAG)
+  OutputTag     = ".kukkiri"
+  # 宣言フレームレートが平均のこの倍率を超えると平均値で打ち直す (video_io.py の plausible_fps)
+  FpsDistrust   = 1.5
+}
+
 # --- 検査結果オブジェクト ---
 function New-CheckResult([System.IO.FileInfo]$File) {
   [PSCustomObject]@{
@@ -701,7 +776,7 @@ function New-CheckResult([System.IO.FileInfo]$File) {
 function Add-Finding($Result, [string]$Severity, [string]$Scope, [string]$Message, [string]$FixKey = "") {
   $Result.Findings.Add([PSCustomObject]@{
     Severity = $Severity   # WARN / FAIL
-    Scope    = $Scope      # common / lada / jasna
+    Scope    = $Scope      # all (全ツール) / common (lada + jasna) / lada / jasna / kukkiri
     Message  = $Message
     FixKey   = $FixKey
   })
@@ -710,6 +785,10 @@ function Add-Finding($Result, [string]$Severity, [string]$Scope, [string]$Messag
 # jasna 固有 finding の追加。Scope の綴り間違いを防ぎ、判定ブロックの行を短く保つ
 function Add-JasnaFinding($Result, [string]$Severity, [string]$Message, [string]$FixKey = "") {
   Add-Finding $Result $Severity "jasna" $Message $FixKey
+}
+
+function Add-KukkiriFinding($Result, [string]$Severity, [string]$Message, [string]$FixKey = "") {
+  Add-Finding $Result $Severity "kukkiri" $Message $FixKey
 }
 
 # --- ffprobe 実行ヘルパ (stderr をメッセージとして回収) ---
@@ -768,7 +847,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
 
   # --- 存在・サイズ ---
   if ($File.Length -eq 0) {
-    Add-Finding $r "FAIL" "common" (T 'file_zero')
+    Add-Finding $r "FAIL" "all" (T 'file_zero')
     $r.Failed = $true
     return $r
   }
@@ -779,7 +858,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
   # 追加のプロセス起動は不要
   $probe = Invoke-FFprobeJson @("-show_format", "-show_streams", "-show_chapters", $p)
   if (-not $probe.Ok) {
-    Add-Finding $r "FAIL" "common" ((T 'ffprobe_fail') -f $probe.Stderr) "remux"
+    Add-Finding $r "FAIL" "all" ((T 'ffprobe_fail') -f $probe.Stderr) "remux"
     $r.Failed = $true
     return $r
   }
@@ -790,7 +869,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
   $aStream = $probe.Json.streams | Where-Object { $_.codec_type -eq "audio" } | Select-Object -First 1
 
   if (-not $vStream) {
-    Add-Finding $r "FAIL" "common" (T 'no_video_stream')
+    Add-Finding $r "FAIL" "all" (T 'no_video_stream')
     $r.Failed = $true
     return $r
   }
@@ -846,7 +925,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
 
   # --- 基本メタデータの妥当性 ---
   if (-not $fps -or $fps -le 0) {
-    Add-Finding $r "FAIL" "common" ((T 'fps_fail') -f $vStream.r_frame_rate) "remux"
+    Add-Finding $r "FAIL" "all" ((T 'fps_fail') -f $vStream.r_frame_rate) "remux"
   }
   # lada-ex は json_video_format['duration'] を直接参照するため、欠落は KeyError で停止 = FAIL。
   # jasna も 0.12.3 以前は同じ (common)。0.12.4 以降はパケット数から算出して処理するため lada-ex のみの FAIL
@@ -858,7 +937,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
     }
   }
   if ($width -le 0 -or $height -le 0) {
-    Add-Finding $r "FAIL" "common" (T 'resolution_fail')
+    Add-Finding $r "FAIL" "all" (T 'resolution_fail')
   }
 
   # --- VFR 検出 ---
@@ -1003,6 +1082,12 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
     Test-JasnaSegments $r $File $codec $vStream.pix_fmt $fieldOrder $vProfile $bitDepth $fps $avgFps $startTime $duration $width $height
   }
 
+  # kukkiri 固有の判定。対象外のときは追加の ffprobe 起動を避けるため呼ばない
+  if ("kukkiri" -in $Targets) {
+    Test-KukkiriInput $r $File $probe.Json $vStream $aStream $codec $width $height $bitDepth `
+      $fps $avgFps $fieldOrder $colorTrc $startTime $subCount $attCount $vCount $chpCount
+  }
+
   # --- lada-ex: time_base ---
   if ($timeBase -eq "1/10000000") {
     Add-Finding $r "WARN" "lada" (T 'timebase_incompatible') "remux"
@@ -1019,7 +1104,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
       $firstPts = [long]$rawPts
     }
   } else {
-    Add-Finding $r "FAIL" "common" (T 'first_pkt_unreadable') "remux"
+    Add-Finding $r "FAIL" "all" (T 'first_pkt_unreadable') "remux"
   }
 
   if ($null -ne $firstPts -and $firstPts -lt 0) {
@@ -1049,7 +1134,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
 
   # --- standard: 音声パケットのタイムスタンプ検査 (jasna 対象時のみ) ---
   if ($Level -in @("standard", "full") -and -not $r.Failed -and
-      $Target -in @("jasna", "both") -and $aStream) {
+      "jasna" -in $Targets -and $aStream) {
     Invoke-AudioPacketScan $r $p
   }
 
@@ -1059,6 +1144,118 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
   }
 
   return $r
+}
+
+# =====================================================================
+# kukkiri 固有の判定 (0.15.5)
+# =====================================================================
+# kukkiri は入力をほぼ拒否しない。GPU デコーダが直接読めない入力は gpu_readable_source が一時フォルダへ
+# 自動変換し、PTS 無し・duration 無し・負 PTS・途中 GOP カットの素材もそのまま通る (0.15.4 で実測)。
+# そのため lada-ex / jasna 共通 (common) の時刻系の FAIL は kukkiri には当てはめず、ここでは
+# 「黙って起きる変換・劣化・同期ずれ」を WARN として予告する
+function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [string]$Codec,
+                           [int]$Width, [int]$Height, [int]$BitDepth, $Fps, $AvgFps, [string]$FieldOrder,
+                           [string]$ColorTrc, $StartTime, [int]$SubCount, [int]$AttCount, [int]$VCount, [int]$ChpCount) {
+  $spec = $KukkiriSpec
+  $rawPix = "$($VStream.pix_fmt)"
+  $formatNames = "$($ProbeJson.format.format_name)" -split ","
+
+  # --- 自動変換 (video_io_gpu.py の gpu_readable_source) ---
+  $containerOk = [bool]($formatNames | Where-Object { $_ -in $spec.Containers })
+  $videoOk = $spec.PixFmts.ContainsKey($Codec) -and $rawPix -in $spec.PixFmts[$Codec]
+  # H.264 のフィールド符号化 (PAFF) は GPU デコーダが読めず再エンコードになる。kukkiri と同じく先頭 2 秒の
+  # 「パケット数 > フレーム数 x 1.5」で判定する (_field_coded)。プログレッシブと分かっている素材は
+  # 該当し得ないため、追加の ffprobe 起動を省く
+  $fieldCoded = $false
+  if ($videoOk -and $Codec -eq "h264" -and $FieldOrder -ne "progressive") {
+    $fc = Invoke-FFprobeJson @("-select_streams", "v:0", "-read_intervals", "%+2", "-count_packets", "-count_frames",
+                               "-show_entries", "stream=nb_read_packets,nb_read_frames", $File.FullName)
+    if ($fc.Ok -and $fc.Json.streams -and $fc.Json.streams[0].nb_read_frames) {
+      $fieldCoded = [int]$fc.Json.streams[0].nb_read_packets -gt 1.5 * [int]$fc.Json.streams[0].nb_read_frames
+    }
+  }
+  if ($fieldCoded) {
+    Add-KukkiriFinding $Result "WARN" (T 'kukkiri_field_coded')
+  } elseif (-not $videoOk) {
+    # 再エンコード先は H.264 (NVENC QP16 / 失敗時 libx264)。長辺が上限を超えるときだけ HEVC
+    $encTo = if ([math]::Max($Width, $Height) -gt $spec.MaxSide) { "HEVC" } else { "H.264" }
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_reencode') -f $Codec, $(if ($rawPix) { $rawPix } else { "?" }), $encTo)
+    # 奇数解像度は h264/hevc の 4:2:0 では表現できないため、必ずこの再エンコード経路で現れる
+    if ($Width -gt 0 -and $Height -gt 0 -and (($Width % 2) -ne 0 -or ($Height % 2) -ne 0)) {
+      Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_odd_dims') -f $Width, $Height)
+    }
+  } elseif (-not $containerOk) {
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_remux') -f $ProbeJson.format.format_name)
+  }
+
+  # 音声。コピーできないコーデックが 1 本でもあると全トラックが AAC 192k に再エンコードされる
+  $badAudio = @($ProbeJson.streams | Where-Object { $_.codec_type -eq "audio" -and $_.codec_name -notin $spec.AudioCodecs } |
+                Select-Object -ExpandProperty codec_name -Unique)
+  if ($badAudio.Count -gt 0) {
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_audio_reencode') -f ($badAudio -join "/"))
+  }
+
+  # --- 出力で失われるもの ---
+  # 出力は常に 8bit 4:2:0 (NVENC へ 8bit RGB で渡す)。色行列とレンジは入力のタグに従って BT.709 の
+  # 限定レンジへ正しく変換される (BT.601 / フルレンジの素材で実測) ため、色空間タグの判定は不要
+  if ($rawPix -and $BitDepth -gt 8) {
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_bitdepth') -f $BitDepth, $rawPix)
+  }
+  if ($ColorTrc -in @("smpte2084", "arib-std-b67")) {
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_hdr') -f $ColorTrc) "color_convert"
+  }
+  # mux は -map 0:v:0 -map 1:a? のみ。チャプターは引き継がれる (実測)。mp4/mov のチャプター用
+  # テキストトラック (bin_data) はチャプターの実体なので失われるものに数えない
+  $isMovSource = [bool]($formatNames | Where-Object { $_ -in @("mov", "mp4", "m4a", "3gp", "3g2", "mj2") })
+  $lostData = @($ProbeJson.streams | Where-Object {
+    $_.codec_type -eq "data" -and -not (
+      $isMovSource -and $ChpCount -gt 0 -and "$($_.tags.handler_name)" -match '(?i)subtitle|chapter')
+  }).Count
+  $lost = @()
+  if ($SubCount -gt 0) { $lost += ((T 'jasna_stream_subtitle')   -f $SubCount) }
+  if ($lostData -gt 0) { $lost += ((T 'jasna_stream_data')       -f $lostData) }
+  if ($AttCount -gt 0) { $lost += ((T 'jasna_stream_attachment') -f $AttCount) }
+  if ($VCount -gt 1)   { $lost += ((T 'kukkiri_stream_video')    -f ($VCount - 1)) }
+  if ($lost.Count -gt 0) {
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_streams_lost') -f ($lost -join " / "))
+  }
+  # 長辺 4096 超は --vr 以外で縮小される (remaster.py の _output_size。ソース調査のみで未実測)
+  if ([math]::Max($Width, $Height) -gt $spec.MaxSide) {
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_max_side') -f $Width, $Height)
+  }
+
+  # --- 同期 ---
+  # 映像は 0 秒から固定フレームレートで打ち直され、音声はコンテナの start_time を引いて置かれる (mux.py)。
+  # 映像がコンテナの開始より遅く始まる素材は、その差だけ映像が早まる (0.1s / 0.5s の素材で実測)。
+  # mp4 → mkv の remux で付く 23 ms 程度の遅延まで警告しないよう、1 フレームと 40 ms の大きい方を閾値にする
+  if ($AStream -and $null -ne $StartTime) {
+    $delay = [double]$StartTime - [double]$Result.FormatStart
+    $frameDur = 0.0
+    if ($AvgFps -gt 0) { $frameDur = 1.0 / $AvgFps } elseif ($Fps -gt 0) { $frameDur = 1.0 / $Fps }
+    if ($delay -gt [math]::Max($frameDur, 0.04)) {
+      Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_video_delay') -f $delay, [math]::Round($delay * 1000))
+    }
+  }
+  # VFR。フレーム不足が 0.5 秒分を超えるとフレームの複製で補われ、同期は保たれる (frame_repeats。実測) ため
+  # 通常の VFR は警告しない。宣言フレームレートが平均の 1.5 倍を超える素材だけは宣言値を捨てて
+  # 平均値で打ち直される (plausible_fps。30fps 宣言・平均 7.5fps の素材で実測)
+  if ($Fps -gt 0 -and $AvgFps -gt 0 -and $Fps -gt $spec.FpsDistrust * $AvgFps) {
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_fps_restamp') -f $Fps, $AvgFps) "vfr"
+  }
+
+  # インターレース。デインターレース機能が無く、出力はプログレッシブとして符号化される (実測)
+  if ($FieldOrder -and $FieldOrder -notin @("progressive", "unknown")) {
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_interlace') -f $FieldOrder) "interlace"
+  }
+
+  # --- フォルダ走査時のみ (cli.py の collect_videos) ---
+  if ($script:IsFolderScan) {
+    if ($File.Extension.ToLower() -notin $spec.ScanExtensions) {
+      Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_ext_folder') -f $File.Extension, ($spec.ScanExtensions -join " "))
+    } elseif ($File.BaseName.Contains($spec.OutputTag)) {
+      Add-KukkiriFinding $Result "WARN" (T 'kukkiri_name_skipped')
+    }
+  }
 }
 
 # --- 全パケット PTS/DTS スキャン (standard / full) ---
@@ -1168,7 +1365,7 @@ function Invoke-DecodeCheck($Result, [string]$FilePath) {
   }
   if ($errors.Count -gt 0) {
     $sample = ($errors | Select-Object -First 3) -join " / "
-    Add-Finding $Result "FAIL" "common" ((T 'decode_error') -f $errors.Count, $sample) "reencode_broken"
+    Add-Finding $Result "FAIL" "all" ((T 'decode_error') -f $errors.Count, $sample) "reencode_broken"
   }
 }
 
@@ -1322,7 +1519,9 @@ function Get-FixSuggestion([string]$FixKey, $Result) {
 # =====================================================================
 # 判定はロジック用の正準値 (OK / WARN / FAIL) を返す。表示は Get-VerdictLabel で言語別に写像する
 function Get-Verdict($Result, [string]$ToolScope) {
-  $relevant = $Result.Findings | Where-Object { $_.Scope -in @("common", $ToolScope) }
+  # common は lada-ex / jasna の両方に当てはまる finding で、kukkiri には当てはまらない
+  $scopes = if ($ToolScope -eq "kukkiri") { @("all", "kukkiri") } else { @("all", "common", $ToolScope) }
+  $relevant = $Result.Findings | Where-Object { $_.Scope -in $scopes }
   if ($relevant | Where-Object { $_.Severity -eq "FAIL" }) { return "FAIL" }
   if ($relevant | Where-Object { $_.Severity -eq "WARN" }) { return "WARN" }
   return "OK"
@@ -1346,11 +1545,17 @@ function Get-VerdictLabel([string]$Verdict) {
 # コンソール表示 (Write-FileReport) と修復スクリプト出力 (Write-FixScriptFile) で
 # 同じ対象を提示するため、両者でこの関数を共用する。
 function Get-RelevantFixKeys($Result) {
+  $scopes = Get-RelevantScopes
   $Result.Findings |
-    Where-Object { $_.FixKey -and ($_.Scope -eq "common" -or
-                   ($_.Scope -eq "lada" -and $Target -in @("lada", "both")) -or
-                   ($_.Scope -eq "jasna" -and $Target -in @("jasna", "both"))) } |
+    Where-Object { $_.FixKey -and $_.Scope -in $scopes } |
     Select-Object -ExpandProperty FixKey -Unique
+}
+
+# 対象ツール ($Targets) に関係する Scope の一覧。対処コマンドと終了コードの絞り込みで共用する
+function Get-RelevantScopes() {
+  $scopes = @("all") + $Targets
+  if ("lada" -in $Targets -or "jasna" -in $Targets) { $scopes += "common" }
+  return $scopes
 }
 
 # =====================================================================
@@ -1405,8 +1610,11 @@ function Add-LogHeader([string]$TargetPath) {
   if ($TargetPath) { Add-LogLine ((T 'log_path') -f $TargetPath) }
   if ($script:LogMode -eq "auto") {
     Add-LogLine ((T 'log_cond') -f $Target, $Level)
-    if ($Target -in @("jasna", "both")) {
+    if ("jasna" -in $Targets) {
       Add-LogLine ((T 'scan_jasna_spec') -f $JasnaVersion, (Get-SegmentsNote))
+    }
+    if ("kukkiri" -in $Targets) {
+      Add-LogLine ((T 'scan_kukkiri_spec') -f $KukkiriSpec.Version)
     }
   }
 }
@@ -1456,10 +1664,13 @@ function Write-FileReport($Result) {
       $tag = if ($f.Severity -eq "FAIL") { "[FAIL]" } else { "[WARN]" }
       $color = if ($f.Severity -eq "FAIL") { "Red" } else { "Yellow" }
       # jasna はバージョンで判定基準が変わるため、スコープラベルにバージョンを載せる
+      # common (lada-ex / jasna 共通) は kukkiri には当てはまらないため、kukkiri が対象のときだけ明示する
       $scopeLabel = switch ($f.Scope) {
-        "lada"  { T 'scope_lada' }
-        "jasna" { (T 'scope_jasna') -f $JasnaVersion }
-        default { "" }
+        "lada"    { T 'scope_lada' }
+        "jasna"   { (T 'scope_jasna') -f $JasnaVersion }
+        "kukkiri" { T 'scope_kukkiri' }
+        "common"  { if ("kukkiri" -in $Targets) { T 'scope_lada_jasna' } else { "" } }
+        default   { "" }
       }
       Write-Out "  $tag $scopeLabel$($f.Message)" $color
     }
@@ -1467,8 +1678,9 @@ function Write-FileReport($Result) {
 
   # 判定行
   $verdictParts = @()
-  if ($Target -in @("lada", "both"))  { $verdictParts += "$(T 'label_lada') → $(Get-VerdictLabel (Get-Verdict $Result 'lada'))" }
-  if ($Target -in @("jasna", "both")) { $verdictParts += "$((T 'label_jasna') -f $JasnaVersion) → $(Get-VerdictLabel (Get-Verdict $Result 'jasna'))" }
+  if ("lada" -in $Targets)    { $verdictParts += "$(T 'label_lada') → $(Get-VerdictLabel (Get-Verdict $Result 'lada'))" }
+  if ("jasna" -in $Targets)   { $verdictParts += "$((T 'label_jasna') -f $JasnaVersion) → $(Get-VerdictLabel (Get-Verdict $Result 'jasna'))" }
+  if ("kukkiri" -in $Targets) { $verdictParts += "$(T 'label_kukkiri') → $(Get-VerdictLabel (Get-Verdict $Result 'kukkiri'))" }
   Write-Out "  $(T 'label_verdict'): $($verdictParts -join ' / ')" White
 
   # 対処コマンド (対象ツールに関係する findings の FixKey を重複排除して提示)
@@ -1499,8 +1711,11 @@ function Write-FixScriptFile($Results, [string]$OutPath) {
   $sb = [System.Collections.Generic.List[string]]::new()
   $sb.Add((T 'fixscript_h1'))
   $sb.Add(((T 'fixscript_h2') -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Target, $Level))
-  if ($Target -in @("jasna", "both")) {
+  if ("jasna" -in $Targets) {
     $sb.Add(((T 'fixscript_h2b') -f $JasnaVersion, (Get-SegmentsNote)))
+  }
+  if ("kukkiri" -in $Targets) {
+    $sb.Add(((T 'fixscript_h2c') -f $KukkiriSpec.Version))
   }
   $sb.Add((T 'fixscript_h3'))
   $sb.Add((T 'fixscript_h4'))
@@ -1568,8 +1783,11 @@ if ($item.PSIsContainer) {
 if ($script:LogMode -eq "single") { Add-LogHeader $item.FullName }
 
 Write-Out ((T 'scan_target') -f $files.Count, $Target, $Level) White
-if ($Target -in @("jasna", "both")) {
+if ("jasna" -in $Targets) {
   Write-Out ((T 'scan_jasna_spec') -f $JasnaVersion, (Get-SegmentsNote)) White
+}
+if ("kukkiri" -in $Targets) {
+  Write-Out ((T 'scan_kukkiri_spec') -f $KukkiriSpec.Version) White
 }
 
 $results = @()
@@ -1606,19 +1824,26 @@ if ($results.Count -gt 1) {
            Measure-Object -Property Length -Maximum).Maximum + 1
   foreach ($res in $results) {
     Write-Out "  " -NoNewline
-    if ($Target -in @("lada", "both")) {
+    if ("lada" -in $Targets) {
       $v = Get-Verdict $res "lada"
       Write-Out "$(T 'label_lada'):" -NoNewline
       Write-Out (Get-VerdictLabel $v).PadRight($padW) (Get-VerdictColor $v) -NoNewline
     }
-    if ($Target -in @("jasna", "both")) {
+    if ("jasna" -in $Targets) {
       $v = Get-Verdict $res "jasna"
       Write-Out "$((T 'label_jasna') -f $JasnaVersion):" -NoNewline
       Write-Out (Get-VerdictLabel $v).PadRight($padW) (Get-VerdictColor $v) -NoNewline
     }
+    if ("kukkiri" -in $Targets) {
+      $v = Get-Verdict $res "kukkiri"
+      Write-Out "$(T 'label_kukkiri'):" -NoNewline
+      Write-Out (Get-VerdictLabel $v).PadRight($padW) (Get-VerdictColor $v) -NoNewline
+    }
     Write-Out " $($res.File.Name)"
-    $first = $res.Findings | Where-Object Severity -eq "FAIL" | Select-Object -First 1
-    if (-not $first) { $first = $res.Findings | Select-Object -First 1 }
+    # 判定列に出していないツールの finding を代表として出さないよう、対象ツールのものに絞る
+    $shown = $res.Findings | Where-Object { $_.Scope -in (Get-RelevantScopes) }
+    $first = $shown | Where-Object Severity -eq "FAIL" | Select-Object -First 1
+    if (-not $first) { $first = $shown | Select-Object -First 1 }
     if ($first) { Write-Out "      $($first.Message)" DarkGray }
   }
 }
@@ -1629,9 +1854,7 @@ if ($FixScript) {
 }
 
 # --- 終了コード: 対象ツールに関係する findings だけで決める ---
-$relevantScopes = @("common")
-if ($Target -in @("lada", "both"))  { $relevantScopes += "lada" }
-if ($Target -in @("jasna", "both")) { $relevantScopes += "jasna" }
+$relevantScopes = Get-RelevantScopes
 $allRelevant = $results.Findings | Where-Object { $_.Scope -in $relevantScopes }
 
 $exitCode = 0
