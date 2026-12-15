@@ -2,7 +2,7 @@
 
 [日本語](README.md) | **English**
 
-Version: 2.0.0
+Version: 2.1.0
 
 A PowerShell tool that inspects videos before you feed them to [lada-ex](https://codeberg.org/comman/lada-ex) / [jasna](https://github.com/Kruk2/jasna) / [kukkiri](https://github.com/treehog2/kukkiri).
 
@@ -150,7 +150,7 @@ This wrapper works as follows.
 | `-Path` (position 0, required) | file or folder | — | Specifying a folder inspects all videos with target extensions at once |
 | `-Target` | `lada` / `jasna` / `kukkiri` / `both` / `all` | `all` | The tool to judge against. Affects the verdict line, fixes, and exit code. `both` means lada-ex and jasna; `all` means all three (2.0.0 changed the default from `both` to `all`; pass `-Target both` for the same results as 1.x) |
 | `-Level` | `quick` / `standard` / `full` | `standard` | Inspection depth (see table below) |
-| `-JasnaVersion` | `0.7.2` / `0.8.1` / `0.9.1` / `0.10.0` / `0.11.1` / `0.12.1` / `0.12.2` / `0.12.4` / `0.13.0` | `0.13.0` | The jasna version to judge against. jasna 0.8.1 moved its media layer to PyAV, which changed the input constraints substantially (from 0.9.1 on, whether an input is accepted is the same as in 0.8.1; later versions changed only how extra streams, `start_pts`, the `--segments` interlace check and CFR requirement, hidden lead-in frames, and a missing `duration` are handled, plus the new `--deinterlace` option and the `--segments` size limit). Only meaningful when `-Target` is `jasna`, `both` or `all` |
+| `-JasnaVersion` | `0.7.2` / `0.8.1` / `0.9.1` / `0.10.0` / `0.11.1` / `0.12.1` / `0.12.2` / `0.12.4` / `0.13.0` / `0.13.1` | `0.13.1` | The jasna version to judge against. jasna 0.8.1 moved its media layer to PyAV, which changed the input constraints substantially (from 0.9.1 on, whether an input is accepted is the same as in 0.8.1; later versions changed only how extra streams, `start_pts`, the `--segments` interlace check and CFR requirement, hidden lead-in frames, and a missing `duration` are handled, plus the new `--deinterlace` option, the `--segments` size limit, how untagged color spaces are read, and which `pix_fmt` values are decoded on the CPU). Only meaningful when `-Target` is `jasna`, `both` or `all` |
 | `-Segments` | switch | off | Adds the stricter checks that apply when jasna's `--segments` (smart rendering) is used. Active on 0.8.1 and later; a no-op on 0.7.2 |
 | `-Lang` | `ja` / `en` / `auto` | `auto` | Display language. `auto` shows Japanese if the OS culture is Japanese, otherwise English (the verdict and exit code are language-independent) |
 | `-Recurse` | switch | off | Also include subdirectories of the folder |
@@ -289,11 +289,11 @@ The criteria are based on the lada-ex 0.12.1-dev source (main as of 2026-10-12).
 
 ### jasna-specific judgments
 
-jasna 0.8.1 replaced its media layer wholesale (python_vali/PyNvVideoCodec → **PyAV**), which changed the input constraints substantially. `-JasnaVersion` selects which set of criteria to apply (default `0.13.0`).
+jasna 0.8.1 replaced its media layer wholesale (python_vali/PyNvVideoCodec → **PyAV**), which changed the input constraints substantially. `-JasnaVersion` selects which set of criteria to apply (default `0.13.1`).
 
 **0.9.1 has the same input constraints as 0.8.1** (established by comparing the v0.8.1 and v0.9.1 sources). 0.9.1 brought back VALI (NVDEC) as the primary decoder, but the `VALI → PyAV hardware decode → software decode` fallback chain is intact, so codec limitations still mean "slower", not "unsupported". The even-dimension requirement, the color-space coercion, the `duration` handling, and the `--segments` gates are unchanged. What 0.9.1 added (LUT, sharpening, scene detection, fMP4 output) is all on the processing side and does not affect whether an input is accepted.
 
-**0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0 also accept the same inputs as 0.8.1** (codec, dimensions, color space). Eight things changed:
+**0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0 / 0.13.1 also accept the same inputs as 0.8.1** (codec, dimensions, color space). Ten things changed:
 
 - 0.10.0 preserves the source's container structure in the output. Every stream other than the processed video (subtitles, chapters, attachments, data, other video streams) is copied to the output; streams that cannot be copied are skipped with a log warning. Text subtitles are converted to `mov_text` / `webvtt` / `ass` to suit the output container. Audio packets with neither PTS nor DTS are no longer dropped.
 - 0.11.1 treats a missing `start_pts` as 0, so the GUI preview no longer aborts with a `TypeError`.
@@ -303,18 +303,21 @@ jasna 0.8.1 replaced its media layer wholesale (python_vali/PyNvVideoCodec → *
 - 0.12.4 can process an input with no `duration` in either the stream or the container (e.g. an MPEG-TS whose download was cut short): it derives the length from the packet count and the frame rate. 0.12.2 and earlier abort with a `KeyError`.
 - 0.13.0 adds `--deinterlace` (`off` / `fast` / `double`, default `off`), which deinterlaces during processing without re-encoding first. It is off by default, so the interlace WARN stays and its message points to the option. jasna decides whether a video is interlaced from the picture itself, not from `field_order`, and skips videos taller than 1088.
 - 0.13.0 makes `--segments` reject inputs larger than the GPU encoder limit (see below).
+- 0.13.1 reads a video whose `color_space` is missing or unknown as BT.709 when it is at least 1280 wide or more than 576 high, and as BT.601 below that. 0.13.0 and earlier treat it as BT.709 at any size.
+- 0.13.1 always decodes on the CPU when `pix_fmt` is not 8-bit or 10-bit 4:2:0. 0.13.0 and earlier could misread the hardware-decoded frames, giving wrong colors or a failure.
 
-| Item | 0.7.2 | 0.8.1 / 0.9.1 | 0.10.0 | 0.11.1 | 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0 | Rationale |
+| Item | 0.7.2 | 0.8.1 / 0.9.1 | 0.10.0 | 0.11.1 | 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0 / 0.13.1 | Rationale |
 |---|---|---|---|---|---|---|
 | Codec other than h264/hevc/vp9/av1 | **FAIL** | WARN | WARN | WARN | WARN | 0.7.2 requires NVDEC and cannot process it. 0.8.1 and later fall back to CPU decoding automatically, so the only cost is speed |
-| `color_space` not recognized | WARN | WARN | WARN | WARN | WARN | 0.8.1 added BT.2020 support. **In every version an unknown tag is silently coerced to BT.709 rather than raising**, so the real cost is shifted colors, not a crash |
-| `color_space` not set | WARN | WARN | WARN | WARN | WARN | Same as above (silently treated as BT.709) |
+| `color_space` not recognized | WARN | WARN | WARN | WARN | WARN | 0.8.1 added BT.2020 support. **In every version an unknown tag is coerced to BT.709 rather than raising** (0.13.1 picks BT.709 or BT.601 from the frame size), so the real cost is shifted colors, not a crash |
+| `color_space` not set | WARN | WARN | WARN | WARN | WARN | Same as above. 0.13.1 guesses the way common players do, so colors shift only if the source is not what its frame size suggests |
 | Odd width or height | — | **FAIL** | **FAIL** | **FAIL** | **FAIL** | The NV12 / P010 conversion in 0.8.1 and later requires even dimensions and aborts **after encoding has started** |
 | `start_pts` missing | WARN | WARN | WARN | — | — | The GUI preview aborts with a `TypeError` (CLI runs still work). 0.11.1 and later treat it as 0, so it is no longer a problem |
 | HDR (PQ / HLG) | WARN | WARN | WARN | WARN | WARN | No tone mapping; the transfer characteristics pass straight through, so output is blown out or crushed |
 | Interlaced | WARN | WARN | WARN | WARN | WARN | jasna does not deinterlace. 0.13.0 deinterlaces during processing with `--deinterlace fast` / `double`, but the default is `off` |
 | Chroma other than 4:2:0 (4:2:2 / 4:4:4 / RGB) | WARN | WARN | WARN | WARN | WARN | Subsampled to 4:2:0, losing color resolution |
 | Bit depth above 10-bit | WARN | WARN | WARN | WARN | WARN | Reduced to 10-bit |
+| `pix_fmt` other than `yuv420p` / `yuvj420p` / `nv12` / `yuv420p10le` / `p010le` | — | — | — | — | WARN (0.13.1 only) | Decoded on the CPU, which is slower. If the codec itself is outside hardware decoding, only that WARN is shown |
 | Negative-PTS packets | WARN | WARN | WARN | WARN | WARN (conditional) | 0.7.2 drops them (missing head). 0.8.1 and later keep them and shift the origin to 0. 0.12.1 and later drop frames before `start_pts`, so when `start_pts` is 0 or more (e.g. an mp4 cut mid-GOP, where the negative-PTS frames are hidden lead-in) this is not a problem; it is a WARN only when `start_pts` itself is negative |
 | Subtitle / data / attachment / chapter streams | WARN | WARN | WARN for some | WARN for some | WARN for some | Up to 0.9.1 they are lost in the output (only the first video stream plus audio are muxed). From 0.10.0 they are copied to the output, so only what may still be lost gets a WARN: data streams without a codec, attachments when the output is not mkv, and bitmap subtitles the output container does not support. The chapter text track in mp4 / mov is excluded because it carries over as chapters |
 | Multiple video streams | WARN | WARN | WARN | WARN | WARN | Only the first one is processed. Up to 0.9.1 the rest are missing from the output; from 0.10.0 they are copied to the output **unprocessed** (so the output contains video with the mosaic still in place) |
@@ -343,30 +346,33 @@ jasna's `--segments` (smart rendering) is far stricter than the normal path, and
 
 ### kukkiri-specific judgments
 
-The criteria are based on the [kukkiri](https://github.com/treehog2/kukkiri) 0.15.5 source and on measurements with 0.15.4 (input handling did not change between 0.15.4 and 0.15.5). There is no version switch.
+The criteria are based on the [kukkiri](https://github.com/treehog2/kukkiri) 0.18.0 source. Items marked "measured" were measured with 0.15.4, and the 0.18.0 source confirms that the handling involved has not changed. There is no version switch, so for 0.17 and earlier the judgments on subtitles, cut mp4 files and VFR differ from what kukkiri actually does. An NVIDIA GPU is assumed (the AMD GPU version converts inputs under different conditions).
 
-kukkiri rejects almost no input. Anything its GPU decoder cannot read directly is converted to MP4 before restoring, and AVIs without PTS, mkv files without a duration, negative PTS and mp4 files cut in the middle of a GOP are all processed as they are (each measured). The kukkiri judgments are therefore mostly WARNs that **announce silent conversions, lost quality or information, and audio desync**. Of the items common to lada-ex / jasna, only these apply to kukkiri as well: zero file size, ffprobe parse failure, no video stream, unknown frame rate, unknown resolution, unreadable first packet, and decode errors.
+kukkiri rejects almost no input. Anything its GPU decoder cannot read directly is converted to MP4 before restoring, and AVIs without PTS, mkv files without a duration and sources with negative PTS are all processed as they are (each measured). The kukkiri judgments are therefore mostly WARNs that **announce silent conversions, lost quality or information, and audio desync**. Of the items common to lada-ex / jasna, only these apply to kukkiri as well: zero file size, ffprobe parse failure, no video stream, unknown frame rate, unknown resolution, unreadable first packet, and decode errors.
 
 | Item | Verdict | Basis |
 |---|---|---|
 | Container other than mp4 / mov | WARN | Remuxed to MP4 in the temp folder before restoring (lossless). Needs about the file's size in free space, plus time |
 | Video other than h264 (`yuv420p` / `yuvj420p`) or hevc (`yuv420p` / `yuvj420p` / `yuv420p10le`) | WARN | Re-encoded to 8-bit 4:2:0 H.264 (HEVC above 4096 px on the longer side) before restoring (NVENC QP16, libx264 on failure). With the restore's own encode the output is two generations down |
 | Field-coded H.264 (PAFF) | WARN | The GPU decoder cannot read it, so it is re-encoded as above. Detected the way kukkiri does it (more than 1.5 packets per frame in the first 2 seconds). Based on the source only; not measured |
+| mp4 / mov cut without re-encoding (two or more lead-in frames that are not shown) | WARN | Re-encoded as above to keep the audio in sync (0.18.0 and later). Detected the way kukkiri does it (packets with the discard flag among the first 300). Based on the source only; not measured |
 | Odd width or height | WARN | After the re-encode above, the output has even dimensions (measured: 641x361 → 642x362, with the pixel aspect ratio adjusted to keep the display size). Processing does not stop |
 | Audio other than aac / mp3 / ac3 / eac3 | WARN | If any track is affected, every audio track is re-encoded to AAC 192 kbps |
 | Bit depth above 8 | WARN | The output is always an 8-bit 4:2:0 mp4 (H.264, or HEVC on request) |
 | HDR (`color_transfer` is `smpte2084` / `arib-std-b67`) | WARN | No tone mapping; the output is 8-bit and carries no color tags |
-| Subtitles / data / attachments / extra video streams | WARN | The output keeps one video stream, all audio streams and chapters. Global metadata such as the title is lost as well |
+| Image subtitles / data / attachments / extra video streams | WARN | An mp4 output keeps one video stream, all audio streams, text subtitles and chapters. Image subtitles (Blu-ray etc.) are kept if `-o` names an `.mkv`, and so are attachments when the source has subtitles. Global metadata such as the title is lost |
 | Longer side above 4096 px | WARN | Downscaled to 4096 px on the longer side unless `--vr` is given (based on the source only) |
 | Video starts later than the container (by more than the larger of one frame and 40 ms) | WARN | The video is restamped from 0s while the audio is placed relative to the container start, so the video runs ahead of the audio by that difference (measured with 0.1 s and 0.5 s delays). Sources whose audio starts later are kept as they are |
-| `r_frame_rate` more than 1.5x `avg_frame_rate` | WARN | The declared rate is ignored and the video is restamped at about the average (measured: a source declaring 30 fps with a 7.5 fps average came out at 7.5 fps). This evens out the motion timing |
+| `r_frame_rate` above both 151.2 fps and about twice the average, with unevenly spaced frames | WARN | Frames cannot be repeated to match the timing, so the video is restamped at about the average. This evens out the motion timing and can drift from the audio (based on the source only; checked at `standard` and above) |
 | Interlaced | WARN | There is no deinterlacer; combing is baked into a progressive output |
 | Extension outside the folder scan | WARN | A folder scan picks up `.mp4 .mkv .mov .avi .wmv .ts .m2ts .mpg .mpeg .m4v .webm .flv`. Passing the file individually still works (detected only for folder input) |
 | File name contains `.kukkiri` | WARN | A folder scan treats it as kukkiri's own output and skips it (detected only for folder input) |
 
 kukkiri handles the following by itself, so they are not reported.
 
-- **Ordinary VFR**: when more than 0.5 seconds' worth of frames is missing, frames are repeated to match the original timing (measured on a 20-second source: 540 frames → 600 frames, audio sync kept). A shortfall of 0.5 seconds or less is not filled, and the video ends up shorter by that much.
+- **Ordinary VFR**: when more than 0.5 seconds' worth of frames is missing, frames are repeated to match the original timing (measured on a 20-second source: 540 frames → 600 frames, audio sync kept). A shortfall of 0.5 seconds or less is not filled, and the video ends up shorter by that much. In 0.18.0 sources whose declared rate is far above the average also stay in sync this way (except the case in the table above).
+- **Wrong declared frame rate**: if the frames are evenly spaced, the rate is corrected to match their actual spacing.
+- **Text subtitles**: `subrip`, `ass`, `webvtt`, `mov_text` and the like are kept in an mp4 output as `mov_text` (0.17.0 and later). Subtitles are not kept when only a section is processed with `--start` / `--duration`.
 - **Color space and range**: converted to limited-range BT.709 according to the input's tags (measured with an HD source tagged BT.601 and a full-range source). The output carries no color tags.
 - **Non-ASCII file names**: processed as they are (measured with a Japanese name).
 
@@ -380,14 +386,14 @@ Each file is shown like this.
 
 ```
 Checking 1 file(s) / Target=all / Level=quick
-jasna spec version: 0.13.0
-kukkiri spec version: 0.15.5
+jasna spec version: 0.13.1
+kukkiri spec version: 0.18.0
 
 === sample.mp4 ===
   Metadata: mp4 / h264 / 1921x1080 / yuv420p / 29.97fps / 0:12:34 / audio: aac
   [WARN] (lada-ex) Negative start PTS (first_pts=-2002). ...
-  [FAIL] (jasna 0.13.0) Odd width or height (1921x1080). jasna requires even dimensions for NV12 conversion ...
-  Verdict: lada-ex → WARN / jasna 0.13.0 → NG / kukkiri → OK
+  [FAIL] (jasna 0.13.1) Odd width or height (1921x1080). jasna requires even dimensions for NV12 conversion ...
+  Verdict: lada-ex → WARN / jasna 0.13.1 → NG / kukkiri → OK
 
   --- Fixes ---
   [PTS problem] Regenerate PTS and remux to mkv (lossless, fast):
@@ -413,7 +419,7 @@ kukkiri spec version: 0.15.5
 | even_dims | Odd width or height | Crop to even dimensions with `crop=trunc(iw/2)*2:trunc(ih/2)*2` and re-encode (padding alternative noted) | re-encode |
 | pixfmt_420 | Chroma other than 4:2:0, excess bit depth | Convert to 8-bit 4:2:0 with `-vf format=yuv420p` and re-encode | re-encode |
 | color_convert | HDR (PQ / HLG) sources | Convert to BT.709 with zscale + tonemap (with a lighter variant noted for SDR sources) | re-encode |
-| color_tag | Missing color space tag | For h264/hevc, lossless tag writing via the `*_metadata` bsf (BT.601 values also noted). For other codecs, no action if the guess is fine, re-encode only when needed | codec-dependent |
+| color_tag | Missing color space tag | Lossless tag writing via the `*_metadata` bsf for h264/hevc, tagging by re-encode for other codecs. The tag written is the one jasna guesses (0.13.1: BT.709 or BT.601 by frame size; 0.13.0 and earlier: BT.709), with the values for the other one noted. No action is needed if the guess matches the actual colors | codec-dependent |
 | range_tag | Unknown color range | For h264/hevc, write `video_full_range_flag=0` via bsf (with a note to use `=1` for `yuvj*`). Otherwise a re-encode suggestion | codec-dependent |
 | vfr | VFR / large PTS gap | A note that remux won't fix it, plus a `-fps_mode cfr` re-encode suggestion (with a note to try as-is first) | re-encode |
 | interlace | Interlaced | Deinterlace with `-vf bwdif` and re-encode | re-encode |
@@ -441,8 +447,8 @@ Note that repair commands that copy all streams with `-map 0` also use `-map -0:
 - It does not validate the resolution / aspect ratio of VR material (VR180/VR360/TAB) (lada-ex has no such validation logic either).
 - Beyond showing the codec name, audio is only checked at `standard` and above for packets that have neither PTS nor DTS (jasna drops those). Container-incompatible audio is re-encoded to AAC by jasna automatically, so no pre-check is needed.
 - The judgment criteria are based on the requirements of lada-ex / jasna / kukkiri at the time of investigation. When the tools' specs change, the constants at the top of the script need review (for jasna, the version-keyed `$JasnaSpecs` table; for kukkiri, `$KukkiriSpec`).
-- kukkiri has a single set of criteria, for 0.15.5. Running out of GPU memory (4K, 8K, VR, kiyo-ltx), files skipped because no mosaic is found, the section re-encode done for `--start` / `--duration`, and kiyo-ltx halving the frame rate of sources above 30 fps depend on the GPU or the options and are not checked.
-- `-JasnaVersion` only offers the versions that have been investigated (0.7.2 / 0.8.1 / 0.9.1 / 0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0). For other versions, pick whichever behaves most closely (0.9.1 for any 0.9.x, 0.10.0 for 0.10.x, 0.11.1 for 0.11.x, 0.12.2 for 0.12.2 and 0.12.3, 0.12.4 for any later 0.12.x, 0.13.0 for any 0.13.x).
+- kukkiri has a single set of criteria, for 0.18.0. Running out of GPU memory (4K, 8K, VR, kiyo-ltx), files skipped because no mosaic is found, the section cut made for `--start` / `--duration`, and kiyo-ltx halving the frame rate of sources above 30 fps depend on the GPU or the options and are not checked.
+- `-JasnaVersion` only offers the versions that have been investigated (0.7.2 / 0.8.1 / 0.9.1 / 0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0 / 0.13.1). For other versions, pick whichever behaves most closely (0.9.1 for any 0.9.x, 0.10.0 for 0.10.x, 0.11.1 for 0.11.x, 0.12.2 for 0.12.2 and 0.12.3, 0.12.4 for any later 0.12.x, 0.13.1 for any later 0.13.x).
 
 ---
 

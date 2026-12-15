@@ -52,13 +52,15 @@
 #     0.12.4: duration が無くてもパケット数とフレームレートから算出して処理する (KeyError にならない)。
 #     0.13.0: --deinterlace (既定 off) が追加され、処理中にデインターレースできる。--segments は
 #             GPU エンコーダの上限 (H.264 は長辺 4096、HEVC / AV1 は 8192) を超える入力を拒否する。
+#     0.13.1: color_space が未設定・未知のとき、幅 1280 以上または高さ 577 以上は BT.709、それ未満は
+#             BT.601 として読む。4:2:0 の 8/10bit 以外は CPU デコードに固定される。
 #             既定の判定基準はこのバージョン
 #     0.8.1+ : 映像の start_time が 0 より大きく 1 フレーム以内だと、mp4 出力で映像だけが 0 秒開始になり
 #             コピーされた音声がその分遅れる (movenc の edit list 計算による。B フレーム入り mp4 を
 #             ffmpeg 既定のまま mkv に remux すると全ストリームが 1 フレーム遅れてこの条件に当たる)
-#     共通    : 未知の color_space タグは黙って BT.709 に読み替えられる (例外にはならず色がずれる)。
+#     共通    : 未知の color_space タグは BT.709 に読み替えられる (例外にはならず色がずれる。0.13.1 は上記)。
 #             duration がストリームにもコンテナにも無いとメタデータ読み取りで KeyError (0.12.3 以前)
-#   kukkiri : 0.15.5 (ソース調査 + 0.15.4 での実測。0.15.4 → 0.15.5 は入力の扱いに差分なし)。
+#   kukkiri : 0.18.0 (ソース調査。0.15.5 から扱いの変わっていない項目は 0.15.4 で実測)。
 #             入力を拒否することはほぼ無く、GPU デコーダが直接読めない入力 (mp4/mov 以外のコンテナ、
 #             h264/hevc の 8bit 4:2:0 (hevc は 10bit も可) 以外の映像、aac/mp3/ac3/eac3 以外の音声) は
 #             処理前に自動で remux / 再エンコードされる。出力は常に 8bit 4:2:0 の mp4 で、映像は 0 秒から
@@ -78,8 +80,8 @@ param(
 
   # 判定基準とする jasna のバージョン。0.8.1 でメディア層が PyAV に移行し制約が大きく変わった。
   # -Target が jasna / both / all のときのみ意味を持つ
-  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1", "0.12.2", "0.12.4", "0.13.0")]
-  [string]$JasnaVersion = "0.13.0",
+  [ValidateSet("0.7.2", "0.8.1", "0.9.1", "0.10.0", "0.11.1", "0.12.1", "0.12.2", "0.12.4", "0.13.0", "0.13.1")]
+  [string]$JasnaVersion = "0.13.1",
 
   # jasna の --segments (スマートレンダリング) 使用を前提に厳格な追加チェックを行う (0.8.1 以降)
   [switch]$Segments,
@@ -107,7 +109,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ツールのバージョン。リリースごとに更新する (README.md / README.en.md のバージョン行も同時に更新すること)
-$ToolVersion = "2.0.0"
+$ToolVersion = "2.1.0"
 
 # -Target を対象ツールの一覧に展開する。以降の分岐は $Target ではなくこの一覧で行う
 $Targets = switch ($Target) {
@@ -148,7 +150,9 @@ $Strings = @{
     vfr_detect             = 'VFR (可変フレームレート) の可能性: r_frame_rate={0:0.###} と avg_frame_rate={1:0.###} が不一致'
     interlace_detect       = 'インターレース素材 (field_order={0})。検出/復元精度が落ちるためデインターレース推奨'
     colorspace_unset       = 'color_space 未設定。jasna は未設定タグを黙って BT.709 として扱うため、実際が BT.601/BT.2020 だと色がずれる'
+    colorspace_unset_sized = 'color_space 未設定。jasna は解像度から {0} として扱う ({1}x{2}。幅 1280 以上または高さ 577 以上なら BT.709、それ未満は BT.601)。実際が {3} などそれ以外だと色がずれる'
     colorspace_unsupported = 'color_space={0} は jasna が認識しないタグ。黙って BT.709 に読み替えられるため、実際の色との差がそのまま出力に残る (認識されるのは {1})'
+    colorspace_unsupported_sized = 'color_space={0} は jasna が認識しないタグ。解像度から {1} として扱われるため、実際の色との差がそのまま出力に残る (認識されるのは {2})'
     colorrange_unknown     = 'color_range 不明で、pix_fmt={0} からは限定レンジ (tv) と推定できない。lada-ex は TorchCodec→PyAV フォールバック (低速化)'
     lada_ext_folder        = '拡張子 {0} は lada-ex のフォルダ走査で無視される可能性がある (Python の mimetypes が video/* と判定する拡張子のみ対象で、結果は OS 依存)。ファイルを個別に指定すれば処理できる'
     lada_codec_slow        = 'コーデック {0} は lada-ex の NVDEC 対象外 (対象は {1})。TorchCodec を使えず CPU デコードに落ちるため低速化する'
@@ -160,6 +164,7 @@ $Strings = @{
     jasna_interlace        = 'インターレース素材 (field_order={0})。jasna はデインターレースを行わないため、櫛状ノイズが出力に残り検出精度も落ちます'
     jasna_interlace_optin  = 'インターレース素材 (field_order={0})。jasna は既定ではデインターレースを行わないため、櫛状ノイズが出力に残り検出精度も落ちます。--deinterlace fast を指定すれば事前の再エンコード無しで処理中にデインターレースできます (jasna は field_order ではなく実画像で判定し、高さ 1088 超は対象外)'
     jasna_chroma           = 'クロマサブサンプリングが 4:2:0 以外 (pix_fmt={0})。jasna は 4:2:0 に間引いて処理するため色解像度が失われます'
+    jasna_pixfmt_slow      = 'pix_fmt={0} は jasna のハードウェアデコードの対象外 (対象は 8/10bit の 4:2:0)。CPU でデコードされるため低速'
     jasna_bitdepth_reduced = '{0}bit 素材 (pix_fmt={1})。jasna は {2}bit に落として処理します'
     jasna_extra_streams    = '{0}は jasna の出力に引き継がれず黙って失われます (映像 1 本 + 音声のみが muxing 対象)'
     jasna_stream_subtitle  = '字幕 {0} 本'
@@ -206,14 +211,17 @@ $Strings = @{
     kukkiri_remux          = 'コンテナ ({0}) は kukkiri の GPU デコーダが直接読めない (読めるのは mp4/mov)。処理前に一時フォルダへ MP4 として自動 remux される (無劣化。元ファイルと同程度の空き容量と時間が必要)'
     kukkiri_reencode       = '映像 ({0} / {1}) は kukkiri の GPU デコーダが直接読めない (読めるのは h264 の yuv420p/yuvj420p と hevc の yuv420p/yuvj420p/yuv420p10le)。処理前に 8bit 4:2:0 の {2} へ自動で再エンコードされ、復元時のエンコードと合わせて 2 世代の劣化になる'
     kukkiri_field_coded    = 'H.264 がフィールド単位で符号化されている (PAFF)。kukkiri の GPU デコーダが直接読めないため、処理前に自動で再エンコードされる (デインターレースはされず、2 世代の劣化になる)'
+    kukkiri_unshown_lead   = '表示されない先頭フレームが {0} 個ある (再エンコードせずに切り出した mp4/mov)。kukkiri は同期ずれを防ぐため処理前に 8bit 4:2:0 の {1} へ自動で再エンコードし、復元時のエンコードと合わせて 2 世代の劣化になる'
     kukkiri_audio_reencode = '音声 ({0}) は kukkiri の mp4 出力へコピーできない (コピーできるのは aac/mp3/ac3/eac3)。1 本でも該当すると全音声トラックが AAC 192 kbps に再エンコードされる'
     kukkiri_bitdepth       = '{0}bit 素材 (pix_fmt={1})。kukkiri の出力は常に 8bit 4:2:0'
     kukkiri_hdr            = 'HDR 素材 (color_trc={0})。kukkiri はトーンマップを行わず、8bit・色タグ無しで出力するため、HDR として再生されず明るさと色が変わる'
-    kukkiri_streams_lost   = '{0}は kukkiri の出力に引き継がれない (出力に入るのは映像 1 本・全音声・チャプターのみ。タイトル等のグローバルメタデータも失われる)'
+    kukkiri_streams_lost   = '{0}は kukkiri の出力に引き継がれない (mp4 出力に入るのは映像 1 本・全音声・テキスト字幕・チャプターのみ。タイトル等のグローバルメタデータも失われる)'
+    kukkiri_stream_subtitle_mkv = '画像字幕など mp4 に入らない字幕 {0} 本 (-o で .mkv を指定すれば残る)'
+    kukkiri_stream_attachment_mkv = '添付 {0} 本 (-o で .mkv を指定すれば残る)'
     kukkiri_stream_video   = '2 本目以降の映像 {0} 本'
     kukkiri_max_side       = '長辺が 4096 px を超える ({0}x{1})。--vr を付けない限り、kukkiri は長辺 4096 px に縮小して出力する'
     kukkiri_video_delay    = '映像がコンテナの開始より {0:0.###}s 遅れて始まる。kukkiri は映像を 0 秒から打ち直し、音声はコンテナの開始を基準に置くため、出力では映像が音声より約 {1} ms 早まる'
-    kukkiri_fps_restamp    = 'r_frame_rate={0:0.###} が平均フレームレート {1:0.###} の 1.5 倍を超える。kukkiri は宣言値を使わず平均値に近いフレームレートで打ち直すため、動きのタイミングが均される'
+    kukkiri_fps_restamp    = 'r_frame_rate={0:0.###} が極端に高く、フレームの間隔が不均一 (平均 {1:0.###} fps)。kukkiri はフレームの複製で時刻を合わせられず、平均に近いフレームレートで打ち直すため、動きのタイミングが均され音声とずれうる'
     kukkiri_interlace      = 'インターレース素材 (field_order={0})。kukkiri はデインターレースを行わず、櫛状ノイズがプログレッシブの映像として焼き込まれる。検出精度も落ちる'
     kukkiri_odd_dims       = '幅または高さが奇数 ({0}x{1})。kukkiri の出力は偶数の解像度になり、画素の縦横比で表示サイズを合わせる (実測: 641x361 → 642x362)'
     kukkiri_ext_folder     = '拡張子 {0} は kukkiri のフォルダ走査対象 ({1}) 外。ファイルを個別に指定すれば処理できる'
@@ -253,11 +261,16 @@ $Strings = @{
   ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1 -avoid_negative_ts disabled "{1}_tagged.mkv"
   ※ SD (DVD) 素材で実際の色が BT.601 なら colour_primaries=5:transfer_characteristics=6:matrix_coefficients=5
 '@
+    fix_color_tag_meta_sized = @'
+[色空間タグ欠落] 実際の色が {3} なら jasna の推定どおりなので対処不要。タグを明示しておく場合 (無劣化):
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}={4} -avoid_negative_ts disabled "{1}_tagged.mkv"
+  ※ 実際の色が {5} なら推定が外れるため {6} にする
+'@
     fix_color_tag_reencode = @'
 [色空間タグ欠落] {2} はビットストリームへのタグ書き込み不可。
-  jasna の自動推定 (HD→BT.709 / SD→BT.601) で色が正しければ対処不要。
-  色がずれる場合のみ再エンコードでタグ付け:
-  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -avoid_negative_ts disabled "{1}_tagged.mkv"
+  jasna は {3} として扱うため、実際の色が {3} なら対処不要。タグを明示する場合は再エンコード:
+  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 {4} -c:a copy -avoid_negative_ts disabled "{1}_tagged.mkv"
+  ※ 実際の色が {5} なら色がずれるため {6} にする
 '@
     fix_range_tag_meta = @'
 [色レンジ不明] 通常の動画は limited (TV) レンジ。タグを付けて remux (無劣化):
@@ -356,7 +369,9 @@ $Strings = @{
     vfr_detect             = 'Possible VFR (variable frame rate): r_frame_rate={0:0.###} and avg_frame_rate={1:0.###} differ'
     interlace_detect       = 'Interlaced source (field_order={0}). Deinterlacing recommended; detection/restoration accuracy drops otherwise'
     colorspace_unset       = 'color_space not set. jasna silently treats unset tags as BT.709, so colors shift if the source is actually BT.601/BT.2020'
+    colorspace_unset_sized = 'color_space not set. jasna picks {0} from the frame size ({1}x{2}; BT.709 from 1280 wide or above 576 lines, BT.601 below). Colors shift if the source is actually something else, such as {3}'
     colorspace_unsupported = 'color_space={0} is a tag jasna does not recognize. It is silently coerced to BT.709, so any mismatch with the real colors carries into the output (recognized: {1})'
+    colorspace_unsupported_sized = 'color_space={0} is a tag jasna does not recognize. It is read as {1}, chosen from the frame size, so any mismatch with the real colors carries into the output (recognized: {2})'
     colorrange_unknown     = 'color_range unknown, and pix_fmt={0} does not let lada-ex infer limited (tv) range. It falls back from TorchCodec to PyAV (slower)'
     lada_ext_folder        = 'Extension {0} may be skipped by lada-ex''s folder scan (only extensions that Python''s mimetypes classifies as video/* are picked up, and the result is OS-dependent). Passing the file individually still works'
     lada_codec_slow        = 'Codec {0} is outside lada-ex''s NVDEC set ({1}). TorchCodec cannot be used, so it falls back to CPU decoding, which is slower'
@@ -368,6 +383,7 @@ $Strings = @{
     jasna_interlace        = 'Interlaced source (field_order={0}). jasna does not deinterlace, so combing remains in the output and detection accuracy drops'
     jasna_interlace_optin  = 'Interlaced source (field_order={0}). jasna does not deinterlace by default, so combing remains in the output and detection accuracy drops. Pass --deinterlace fast to deinterlace during processing without re-encoding first (jasna decides from the picture, not field_order, and skips videos taller than 1088)'
     jasna_chroma           = 'Chroma subsampling is not 4:2:0 (pix_fmt={0}). jasna subsamples to 4:2:0, losing color resolution'
+    jasna_pixfmt_slow      = 'pix_fmt={0} is outside jasna''s hardware decoding (8/10-bit 4:2:0 only). It is decoded on the CPU, which is slower'
     jasna_bitdepth_reduced = '{0}-bit source (pix_fmt={1}). jasna reduces it to {2}-bit'
     jasna_extra_streams    = '{0} will be silently lost — jasna muxes only the first video stream plus the audio streams'
     jasna_stream_subtitle  = '{0} subtitle stream(s)'
@@ -414,14 +430,17 @@ $Strings = @{
     kukkiri_remux          = 'The container ({0}) is not directly readable by kukkiri''s GPU decoder (mp4/mov only). It is remuxed to MP4 in the temp folder before restoring (lossless; needs about the file''s size in free space, plus time)'
     kukkiri_reencode       = 'The video ({0} / {1}) is not directly readable by kukkiri''s GPU decoder (readable: h264 in yuv420p/yuvj420p, hevc in yuv420p/yuvj420p/yuv420p10le). It is re-encoded to 8-bit 4:2:0 {2} before restoring, so with the restore''s own encode the output is two generations down'
     kukkiri_field_coded    = 'The H.264 stream is field-coded (PAFF). kukkiri''s GPU decoder cannot read it directly, so it is re-encoded before restoring (not deinterlaced; two generations of loss)'
+    kukkiri_unshown_lead   = 'The file starts with {0} frames that are not shown (an mp4/mov cut without re-encoding). To keep audio sync, kukkiri re-encodes it to 8-bit 4:2:0 {1} before restoring, so with the restore''s own encode the output is two generations down'
     kukkiri_audio_reencode = 'Audio ({0}) cannot be copied into kukkiri''s mp4 output (copyable: aac/mp3/ac3/eac3). If any track is affected, every audio track is re-encoded to AAC 192 kbps'
     kukkiri_bitdepth       = '{0}-bit source (pix_fmt={1}). kukkiri always writes 8-bit 4:2:0'
     kukkiri_hdr            = 'HDR source (color_trc={0}). kukkiri performs no tone mapping and writes 8-bit video without color tags, so the output does not play as HDR and its brightness and colors change'
-    kukkiri_streams_lost   = '{0} will not be carried into kukkiri''s output (it keeps one video stream, all audio streams and chapters; global metadata such as the title is lost as well)'
+    kukkiri_streams_lost   = '{0} will not be carried into kukkiri''s output (an mp4 output keeps one video stream, all audio streams, text subtitles and chapters; global metadata such as the title is lost as well)'
+    kukkiri_stream_subtitle_mkv = '{0} subtitle stream(s) mp4 cannot hold, such as image subtitles (kept if -o names an .mkv)'
+    kukkiri_stream_attachment_mkv = '{0} attachment stream(s) (kept if -o names an .mkv)'
     kukkiri_stream_video   = '{0} extra video stream(s)'
     kukkiri_max_side       = 'The longer side exceeds 4096 px ({0}x{1}). Unless --vr is given, kukkiri downscales the output to 4096 px on the longer side'
     kukkiri_video_delay    = 'The video starts {0:0.###}s after the container start. kukkiri restamps the video from 0s and places the audio relative to the container start, so in the output the video runs about {1} ms ahead of the audio'
-    kukkiri_fps_restamp    = 'r_frame_rate={0:0.###} is more than 1.5x the average frame rate {1:0.###}. kukkiri ignores the declared rate and restamps at about the average, which evens out the motion timing'
+    kukkiri_fps_restamp    = 'r_frame_rate={0:0.###} is extremely high and the frames are unevenly spaced (average {1:0.###} fps). kukkiri cannot repeat frames to match the timing and restamps at about the average, which evens out the motion timing and can drift from the audio'
     kukkiri_interlace      = 'Interlaced source (field_order={0}). kukkiri does not deinterlace, so combing is baked into a progressive output, and detection accuracy drops'
     kukkiri_odd_dims       = 'Odd width or height ({0}x{1}). kukkiri''s output gets even dimensions, with the pixel aspect ratio adjusted to keep the display size (measured: 641x361 → 642x362)'
     kukkiri_ext_folder     = 'Extension {0} is outside kukkiri''s folder-scan list ({1}). Passing the file individually still works'
@@ -461,11 +480,16 @@ $Strings = @{
   ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1 -avoid_negative_ts disabled "{1}_tagged.mkv"
   Note: for SD (DVD) sources whose actual colors are BT.601, use colour_primaries=5:transfer_characteristics=6:matrix_coefficients=5
 '@
+    fix_color_tag_meta_sized = @'
+[Missing color space tag] If the actual colors are {3}, jasna already guesses right and no action is needed. To write the tag explicitly (lossless):
+  ffmpeg -i "{0}" -map 0 -map -0:d -c copy -bsf:v:0 {2}={4} -avoid_negative_ts disabled "{1}_tagged.mkv"
+  Note: if the actual colors are {5}, the guess is wrong; use {6}
+'@
     fix_color_tag_reencode = @'
 [Missing color space tag] {2} does not support writing tags into the bitstream.
-  No action needed if jasna's auto guess (HD→BT.709 / SD→BT.601) gives correct colors.
-  Only tag via re-encode if colors are off:
-  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a copy -avoid_negative_ts disabled "{1}_tagged.mkv"
+  jasna reads it as {3}, so no action is needed if the actual colors are {3}. To tag it explicitly, re-encode:
+  ffmpeg -i "{0}" -map 0 -map -0:d -c:v hevc_nvenc -preset p5 -cq 19 {4} -c:a copy -avoid_negative_ts disabled "{1}_tagged.mkv"
+  Note: if the actual colors are {5}, colors shift; use {6} instead
 '@
     fix_range_tag_meta = @'
 [Unknown color range] Most videos use limited (TV) range. Add the tag and remux (lossless):
@@ -640,6 +664,10 @@ $JasnaSpecs = @{
     InterlaceKey  = "jasna_interlace"
     # --segments が拒否する入力の長辺の上限 (入力コーデック別)。0.13.0 で追加。$null は制限なし
     SegMaxSide    = $null
+    # color_space が未設定・未知のとき、一律 BT.709 ではなく解像度で BT.709 / BT.601 を選ぶか (0.13.1 以降)
+    MatrixBySize  = $false
+    # 4:2:0 の 8/10bit 以外を CPU デコードに固定するか (0.13.1 以降)
+    NonNativeSoftware = $false
   }
   "0.8.1" = @{
     HwCodecs      = @("h264", "hevc", "vp9", "av1")
@@ -669,6 +697,8 @@ $JasnaSpecs = @{
     DurationKeyError = $true
     InterlaceKey  = "jasna_interlace"
     SegMaxSide    = $null
+    MatrixBySize  = $false
+    NonNativeSoftware = $false
   }
 }
 # 0.9.1: 入力に関わる仕様は 0.8.1 と同一のため同じテーブルを共有する (v0.8.1..v0.9.1 のソース比較による)。
@@ -720,6 +750,14 @@ $JasnaSpecs["0.12.4"].DurationKeyError = $false
 $JasnaSpecs["0.13.0"] = $JasnaSpecs["0.12.4"].Clone()
 $JasnaSpecs["0.13.0"].InterlaceKey = "jasna_interlace_optin"
 $JasnaSpecs["0.13.0"].SegMaxSide = @{ h264 = 4096; hevc = 8192; av1 = 8192 }
+# 0.13.1: 入力の可否は 0.13.0 と同一。変わったのは次の 2 点
+#   - probe.py の probed_color_space_name (de5d35a5, 3b901074): 未設定・未知の color_space を、幅 1280 以上または
+#     高さ 577 以上なら BT.709、それ未満なら BT.601 として読む (0.13.0 以前は一律 BT.709)
+#   - video_decoder.py の _decode_path (d26dca77): pix_fmt が NATIVE_420_FORMATS 以外ならソフトウェアデコードに
+#     固定する (0.13.0 以前はハードウェアフレームを NV12 / P010 として読み、色化けや失敗があった)
+$JasnaSpecs["0.13.1"] = $JasnaSpecs["0.13.0"].Clone()
+$JasnaSpecs["0.13.1"].MatrixBySize = $true
+$JasnaSpecs["0.13.1"].NonNativeSoftware = $true
 $JasnaSpec = $JasnaSpecs[$JasnaVersion]
 
 # jasna 0.10.0 以降で出力コンテナが対応しないとスキップされうるビットマップ字幕
@@ -738,11 +776,14 @@ $SegPixFmts      = @("yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le")    
 $SegFieldOrders  = @("unknown", "progressive")                                          # :120-122
 $SegH264Profiles = @("baseline", "constrained baseline", "main", "high")                # :22-27
 
-# --- kukkiri の仕様 (0.15.5。ソース調査 + 0.15.4 での実測) ---
+# 0.13.1 がハードウェアデコードで読める pix_fmt (probe.py の NATIVE_420_FORMATS)
+$JasnaNativePixFmts = @("yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le")
+
+# --- kukkiri の仕様 (0.18.0。ソース調査。0.15.5 から変わっていない項目は 0.15.4 で実測) ---
 # バージョン切り替えは設けていない (アプリ内更新で旧版が残りにくい)。差分が出たら jasna と同じく
 # バージョン別テーブルにし、判定本体に分岐を散らさないこと
 $KukkiriSpec = @{
-  Version       = "0.15.5"
+  Version       = "0.18.0"
   # GPU デコーダ (PyNvVideoCodec) が直接読めるコンテナ。ffprobe の format_name の要素で判定する
   # (video_io_gpu.py の GPU_READABLE_CONTAINERS)。これ以外は処理前に MP4 へ remux される
   Containers    = @("mp4", "mov")
@@ -756,8 +797,13 @@ $KukkiriSpec = @{
   ScanExtensions = @(".mp4", ".mkv", ".mov", ".avi", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg", ".m4v", ".webm", ".flv")
   # フォルダ走査で自身の出力として除外される名前 (cli.py の OUTPUT_TAG)
   OutputTag     = ".kukkiri"
-  # 宣言フレームレートが平均のこの倍率を超えると平均値で打ち直す (video_io.py の plausible_fps)
-  FpsDistrust   = 1.5
+  # mp4 出力に mov_text として残る字幕 (video_io.py の MP4_TEXT_SUBTITLES)。これ以外は .mkv 出力でのみ残る
+  TextSubtitles = @("subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text")
+  # 先頭の何パケットで非表示フレームを数えるか (video_io_gpu.py の LEAD_PACKETS)。2 つ以上で再エンコードになる
+  LeadPackets   = 300
+  # フレーム複製による時刻の補正 (video_io.py の frame_repeats) を諦める条件。宣言フレームレートがこの値
+  # (STANDARD_FPS の最大 144 x 1.05) を超え、かつ補正後のフレーム数が元の 2 倍を超えるとき
+  RepeatMaxFps  = 151.2
 }
 
 # --- 検査結果オブジェクト ---
@@ -770,6 +816,8 @@ function New-CheckResult([System.IO.FileInfo]$File) {
     FormatStart = 0.0    # コンテナの start_time (秒)。ffmpeg CLI はこれを差し引いて出力するため、差分だけを -output_ts_offset で補正する
     Findings = [System.Collections.Generic.List[object]]::new()  # Severity/Scope/Message/FixKey
     Failed   = $false   # ffprobe 自体が失敗 (メタデータ無し)
+    ColorGuess = "bt709"       # タグなしのとき jasna が使う色行列 (bt709 / bt601)。color_tag の修復コマンドで使う
+    KukkiriReencode = $false   # kukkiri が処理前に映像を再エンコードするか (CFR 化されるため打ち直しの判定が不要になる)
   }
 }
 
@@ -979,12 +1027,17 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
   # =====================================================================
   $csList = $JasnaSpec.Colorspaces -join "/"
 
-  # 色空間。対応外でも例外にはならず黙って BT.709 に読み替えられる (media/__init__.py) ため、
+  # 色空間。対応外でも例外にはならず BT.709 (0.13.1 以降は解像度で BT.709 / BT.601) に読み替えられるため、
   # 実害は「処理不能」ではなく「色ずれ」= WARN
+  if ($JasnaSpec.MatrixBySize -and $width -lt 1280 -and $height -le 576) { $r.ColorGuess = "bt601" }
+  $guessName = if ($r.ColorGuess -eq "bt601") { "BT.601" } else { "BT.709" }
+  $otherName = if ($r.ColorGuess -eq "bt601") { "BT.709" } else { "BT.601" }
   if (-not $colorSpace -or $colorSpace -eq "unknown") {
-    Add-JasnaFinding $r "WARN" (T 'colorspace_unset') "color_tag"
+    $msg = if ($JasnaSpec.MatrixBySize) { (T 'colorspace_unset_sized') -f $guessName, $width, $height, $otherName } else { T 'colorspace_unset' }
+    Add-JasnaFinding $r "WARN" $msg "color_tag"
   } elseif ($colorSpace -notin $JasnaSpec.Colorspaces) {
-    Add-JasnaFinding $r "WARN" ((T 'colorspace_unsupported') -f $colorSpace, $csList) "color_tag"
+    $msg = if ($JasnaSpec.MatrixBySize) { (T 'colorspace_unsupported_sized') -f $colorSpace, $guessName, $csList } else { (T 'colorspace_unsupported') -f $colorSpace, $csList }
+    Add-JasnaFinding $r "WARN" $msg "color_tag"
   }
 
   # コーデック。0.7.2 は NVDEC 必須で FAIL、0.8.1 は CPU フォールバックで WARN
@@ -1022,6 +1075,10 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
     if ($bitDepth -gt $JasnaSpec.MaxBitDepth) {
       Add-JasnaFinding $r "WARN" `
         ((T 'jasna_bitdepth_reduced') -f $bitDepth, $vStream.pix_fmt, $JasnaSpec.MaxBitDepth) "pixfmt_420"
+    }
+    # 0.13.1 以降: 4:2:0 の 8/10bit 以外は CPU デコード。コーデック自体が対象外なら codec_slow で報告済み
+    if ($JasnaSpec.NonNativeSoftware -and $codec -in $JasnaSpec.HwCodecs -and $vStream.pix_fmt -notin $JasnaNativePixFmts) {
+      Add-JasnaFinding $r "WARN" ((T 'jasna_pixfmt_slow') -f $vStream.pix_fmt) "pixfmt_420"
     }
   }
 
@@ -1129,7 +1186,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
 
   # --- standard: 全パケット PTS/DTS スキャン ---
   if ($Level -in @("standard", "full") -and -not $r.Failed) {
-    Invoke-PacketScan $r $p $tbVal $duration $avgFps
+    Invoke-PacketScan $r $p $tbVal $duration $avgFps $fps
   }
 
   # --- standard: 音声パケットのタイムスタンプ検査 (jasna 対象時のみ) ---
@@ -1147,10 +1204,11 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
 }
 
 # =====================================================================
-# kukkiri 固有の判定 (0.15.5)
+# kukkiri 固有の判定 (0.18.0)
 # =====================================================================
 # kukkiri は入力をほぼ拒否しない。GPU デコーダが直接読めない入力は gpu_readable_source が一時フォルダへ
-# 自動変換し、PTS 無し・duration 無し・負 PTS・途中 GOP カットの素材もそのまま通る (0.15.4 で実測)。
+# 自動変換し、PTS 無し・duration 無し・負 PTS の素材もそのまま通る (0.15.4 で実測)。途中 GOP カットの
+# mp4/mov は 0.18.0 から再エンコードを経て処理される。
 # そのため lada-ex / jasna 共通 (common) の時刻系の FAIL は kukkiri には当てはめず、ここでは
 # 「黙って起きる変換・劣化・同期ずれ」を WARN として予告する
 function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [string]$Codec,
@@ -1174,11 +1232,26 @@ function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [stri
       $fieldCoded = [int]$fc.Json.streams[0].nb_read_packets -gt 1.5 * [int]$fc.Json.streams[0].nb_read_frames
     }
   }
+  # 音声。コピーできないコーデックが 1 本でもあると全トラックが AAC 192k に再エンコードされる
+  $badAudio = @($ProbeJson.streams | Where-Object { $_.codec_type -eq "audio" -and $_.codec_name -notin $spec.AudioCodecs } |
+                Select-Object -ExpandProperty codec_name -Unique)
+  # 再エンコードせずに切り出した mp4/mov の、表示されない先頭フレーム (_unshown_lead。discard フラグ付きパケット)。
+  # kukkiri が調べるのは変換が一切要らない入力だけなので、同じ条件のときだけ ffprobe を起動する
+  $lead = 0
+  if ($containerOk -and $videoOk -and -not $fieldCoded -and $badAudio.Count -eq 0) {
+    $lp = Invoke-FFprobeJson @("-select_streams", "v:0", "-read_intervals", "%+#$($spec.LeadPackets)",
+                               "-show_entries", "packet=flags", $File.FullName)
+    if ($lp.Ok -and $lp.Json.packets) { $lead = @($lp.Json.packets | Where-Object { "$($_.flags)".Contains("D") }).Count }
+  }
+  $Result.KukkiriReencode = $fieldCoded -or -not $videoOk -or $lead -gt 1
+  # 再エンコード先は H.264 (NVENC QP16 / 失敗時 libx264)。長辺が上限を超えるときだけ HEVC
+  $encTo = if ([math]::Max($Width, $Height) -gt $spec.MaxSide) { "HEVC" } else { "H.264" }
   if ($fieldCoded) {
     Add-KukkiriFinding $Result "WARN" (T 'kukkiri_field_coded')
+  } elseif ($lead -gt 1) {
+    $leadDesc = if ($lead -ge $spec.LeadPackets) { "$lead+" } else { "$lead" }
+    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_unshown_lead') -f $leadDesc, $encTo)
   } elseif (-not $videoOk) {
-    # 再エンコード先は H.264 (NVENC QP16 / 失敗時 libx264)。長辺が上限を超えるときだけ HEVC
-    $encTo = if ([math]::Max($Width, $Height) -gt $spec.MaxSide) { "HEVC" } else { "H.264" }
     Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_reencode') -f $Codec, $(if ($rawPix) { $rawPix } else { "?" }), $encTo)
     # 奇数解像度は h264/hevc の 4:2:0 では表現できないため、必ずこの再エンコード経路で現れる
     if ($Width -gt 0 -and $Height -gt 0 -and (($Width % 2) -ne 0 -or ($Height % 2) -ne 0)) {
@@ -1188,9 +1261,6 @@ function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [stri
     Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_remux') -f $ProbeJson.format.format_name)
   }
 
-  # 音声。コピーできないコーデックが 1 本でもあると全トラックが AAC 192k に再エンコードされる
-  $badAudio = @($ProbeJson.streams | Where-Object { $_.codec_type -eq "audio" -and $_.codec_name -notin $spec.AudioCodecs } |
-                Select-Object -ExpandProperty codec_name -Unique)
   if ($badAudio.Count -gt 0) {
     Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_audio_reencode') -f ($badAudio -join "/"))
   }
@@ -1204,17 +1274,20 @@ function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [stri
   if ($ColorTrc -in @("smpte2084", "arib-std-b67")) {
     Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_hdr') -f $ColorTrc) "color_convert"
   }
-  # mux は -map 0:v:0 -map 1:a? のみ。チャプターは引き継がれる (実測)。mp4/mov のチャプター用
-  # テキストトラック (bin_data) はチャプターの実体なので失われるものに数えない
+  # 残るのは映像 1 本・全音声・チャプター (実測) と字幕 (0.17.0 以降)。mp4 出力ではテキスト字幕だけが mov_text で
+  # 残り、画像字幕と添付は .mkv 出力でのみ残る (添付は字幕があるときだけコピーされる。subtitle_options)。
+  # mp4/mov のチャプター用テキストトラック (bin_data) はチャプターの実体なので失われるものに数えない
   $isMovSource = [bool]($formatNames | Where-Object { $_ -in @("mov", "mp4", "m4a", "3gp", "3g2", "mj2") })
   $lostData = @($ProbeJson.streams | Where-Object {
     $_.codec_type -eq "data" -and -not (
       $isMovSource -and $ChpCount -gt 0 -and "$($_.tags.handler_name)" -match '(?i)subtitle|chapter')
   }).Count
+  $lostSubs = @($ProbeJson.streams | Where-Object { $_.codec_type -eq "subtitle" -and $_.codec_name -notin $spec.TextSubtitles }).Count
+  $attKey = if ($SubCount -gt 0) { 'kukkiri_stream_attachment_mkv' } else { 'jasna_stream_attachment' }
   $lost = @()
-  if ($SubCount -gt 0) { $lost += ((T 'jasna_stream_subtitle')   -f $SubCount) }
+  if ($lostSubs -gt 0) { $lost += ((T 'kukkiri_stream_subtitle_mkv') -f $lostSubs) }
   if ($lostData -gt 0) { $lost += ((T 'jasna_stream_data')       -f $lostData) }
-  if ($AttCount -gt 0) { $lost += ((T 'jasna_stream_attachment') -f $AttCount) }
+  if ($AttCount -gt 0) { $lost += ((T $attKey)                   -f $AttCount) }
   if ($VCount -gt 1)   { $lost += ((T 'kukkiri_stream_video')    -f ($VCount - 1)) }
   if ($lost.Count -gt 0) {
     Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_streams_lost') -f ($lost -join " / "))
@@ -1237,11 +1310,7 @@ function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [stri
     }
   }
   # VFR。フレーム不足が 0.5 秒分を超えるとフレームの複製で補われ、同期は保たれる (frame_repeats。実測) ため
-  # 通常の VFR は警告しない。宣言フレームレートが平均の 1.5 倍を超える素材だけは宣言値を捨てて
-  # 平均値で打ち直される (plausible_fps。30fps 宣言・平均 7.5fps の素材で実測)
-  if ($Fps -gt 0 -and $AvgFps -gt 0 -and $Fps -gt $spec.FpsDistrust * $AvgFps) {
-    Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_fps_restamp') -f $Fps, $AvgFps) "vfr"
-  }
+  # 警告しない。複製で補えない例外だけは全パケットの時刻が要るため Invoke-PacketScan で判定する
 
   # インターレース。デインターレース機能が無く、出力はプログレッシブとして符号化される (実測)
   if ($FieldOrder -and $FieldOrder -notin @("progressive", "unknown")) {
@@ -1259,7 +1328,7 @@ function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [stri
 }
 
 # --- 全パケット PTS/DTS スキャン (standard / full) ---
-function Invoke-PacketScan($Result, [string]$FilePath, $TimeBaseValue, [double]$Duration = 0, $AvgFps = $null) {
+function Invoke-PacketScan($Result, [string]$FilePath, $TimeBaseValue, [double]$Duration = 0, $AvgFps = $null, $Fps = $null) {
   $ErrorActionPreference = "Continue"  # PS5.1: stderr リダイレクトでの NativeCommandError 停止を防ぐ
   $lines = & $FFprobe -v error -select_streams v:0 -show_entries packet=pts,dts -of csv=p=0 $FilePath 2>$null
   if ($LASTEXITCODE -ne 0 -or -not $lines) {
@@ -1329,6 +1398,27 @@ function Invoke-PacketScan($Result, [string]$FilePath, $TimeBaseValue, [double]$
       }
       if ($gapCount -gt 0) {
         Add-Finding $Result "WARN" "lada" ((T 'pktscan_gap') -f $gapCount, ($maxGap * $TimeBaseValue)) "vfr"
+      }
+    }
+  }
+
+  # kukkiri: 宣言フレームレートが極端に高い VFR だけは複製で補えず、平均フレームレートで打ち直される
+  # (remaster.py の stream_rate)。フレーム間隔が均一なら (_cadence_fps) 宣言値の誤りが直るだけなので対象外。
+  # 処理前に再エンコードされる入力は CFR 化されるため該当しない
+  if ("kukkiri" -in $Targets -and -not $Result.KukkiriReencode -and $TimeBaseValue -and $Fps -and
+      $Fps -gt $KukkiriSpec.RepeatMaxFps -and $ptsSeen.Count -ge 2) {
+    $times = [long[]]@($ptsSeen)
+    [Array]::Sort($times)
+    $span = ($times[-1] - $times[0]) * $TimeBaseValue
+    if ($span * $Fps + 1 -gt 2 * $ptsList.Count) {
+      $rate = ($times.Count - 1) / $span
+      $off = 0.0
+      for ($i = 0; $i -lt $times.Count; $i++) {
+        $d = [math]::Abs(($times[$i] - $times[0]) * $TimeBaseValue - $i / $rate)
+        if ($d -gt $off) { $off = $d }
+      }
+      if ($off -gt [math]::Max(0.1, 2 / $rate)) {
+        Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_fps_restamp') -f $Fps, $rate) "vfr"
       }
     }
   }
@@ -1490,11 +1580,18 @@ function Get-FixSuggestion([string]$FixKey, $Result) {
     }
     "color_convert" { (T 'fix_color_convert') -f $p, $stem }
     "color_tag" {
-      if ($Result.Codec -in @("h264", "hevc")) {
-        $bsf = "$($Result.Codec)_metadata"
-        (T 'fix_color_tag_meta') -f $p, $stem, $bsf
+      # 既定のコマンドは jasna の推定と同じ側のタグを書く (推定が正しい素材で実行しても色が変わらない)。逆側は注記
+      $tag709 = @("BT.709", "colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+                  "-colorspace bt709 -color_primaries bt709 -color_trc bt709")
+      $tag601 = @("BT.601", "colour_primaries=6:transfer_characteristics=6:matrix_coefficients=6",
+                  "-colorspace smpte170m -color_primaries smpte170m -color_trc smpte170m")
+      if ($Result.ColorGuess -eq "bt601") { $main = $tag601; $alt = $tag709 } else { $main = $tag709; $alt = $tag601 }
+      if ($Result.Codec -notin @("h264", "hevc")) {
+        (T 'fix_color_tag_reencode') -f $p, $stem, $Result.Codec, $main[0], $main[2], $alt[0], $alt[2]
+      } elseif ($JasnaSpec.MatrixBySize) {
+        (T 'fix_color_tag_meta_sized') -f $p, $stem, "$($Result.Codec)_metadata", $main[0], $main[1], $alt[0], $alt[1]
       } else {
-        (T 'fix_color_tag_reencode') -f $p, $stem, $Result.Codec
+        (T 'fix_color_tag_meta') -f $p, $stem, "$($Result.Codec)_metadata"
       }
     }
     "range_tag" {
