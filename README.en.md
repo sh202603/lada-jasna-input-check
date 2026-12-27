@@ -2,7 +2,7 @@
 
 [日本語](README.md) | **English**
 
-Version: 2.1.0
+Version: 2.1.1
 
 A PowerShell tool that inspects videos before you feed them to [lada-ex](https://codeberg.org/comman/lada-ex) / [jasna](https://github.com/Kruk2/jasna) / [kukkiri](https://github.com/treehog2/kukkiri).
 
@@ -346,7 +346,7 @@ jasna's `--segments` (smart rendering) is far stricter than the normal path, and
 
 ### kukkiri-specific judgments
 
-The criteria are based on the [kukkiri](https://github.com/treehog2/kukkiri) 0.18.0 source. Items marked "measured" were measured with 0.15.4, and the 0.18.0 source confirms that the handling involved has not changed. There is no version switch, so for 0.17 and earlier the judgments on subtitles, cut mp4 files and VFR differ from what kukkiri actually does. An NVIDIA GPU is assumed (the AMD GPU version converts inputs under different conditions).
+The criteria are based on the [kukkiri](https://github.com/treehog2/kukkiri) 0.19.8 source. Items marked "measured" were measured with 0.15.4, and the 0.19.8 source confirms that the handling involved has not changed. There is no version switch, so the judgment on VFR for 0.18.0 and earlier, and also those on subtitles and cut mp4 files for 0.17 and earlier, differ from what kukkiri actually does. An NVIDIA GPU is assumed (the AMD GPU version converts inputs under different conditions).
 
 kukkiri rejects almost no input. Anything its GPU decoder cannot read directly is converted to MP4 before restoring, and AVIs without PTS, mkv files without a duration and sources with negative PTS are all processed as they are (each measured). The kukkiri judgments are therefore mostly WARNs that **announce silent conversions, lost quality or information, and audio desync**. Of the items common to lada-ex / jasna, only these apply to kukkiri as well: zero file size, ffprobe parse failure, no video stream, unknown frame rate, unknown resolution, unreadable first packet, and decode errors.
 
@@ -363,14 +363,13 @@ kukkiri rejects almost no input. Anything its GPU decoder cannot read directly i
 | Image subtitles / data / attachments / extra video streams | WARN | An mp4 output keeps one video stream, all audio streams, text subtitles and chapters. Image subtitles (Blu-ray etc.) are kept if `-o` names an `.mkv`, and so are attachments when the source has subtitles. Global metadata such as the title is lost |
 | Longer side above 4096 px | WARN | Downscaled to 4096 px on the longer side unless `--vr` is given (based on the source only) |
 | Video starts later than the container (by more than the larger of one frame and 40 ms) | WARN | The video is restamped from 0s while the audio is placed relative to the container start, so the video runs ahead of the audio by that difference (measured with 0.1 s and 0.5 s delays). Sources whose audio starts later are kept as they are |
-| `r_frame_rate` above both 151.2 fps and about twice the average, with unevenly spaced frames | WARN | Frames cannot be repeated to match the timing, so the video is restamped at about the average. This evens out the motion timing and can drift from the audio (based on the source only; checked at `standard` and above) |
 | Interlaced | WARN | There is no deinterlacer; combing is baked into a progressive output |
 | Extension outside the folder scan | WARN | A folder scan picks up `.mp4 .mkv .mov .avi .wmv .ts .m2ts .mpg .mpeg .m4v .webm .flv`. Passing the file individually still works (detected only for folder input) |
 | File name contains `.kukkiri` | WARN | A folder scan treats it as kukkiri's own output and skips it (detected only for folder input) |
 
 kukkiri handles the following by itself, so they are not reported.
 
-- **Ordinary VFR**: when more than 0.5 seconds' worth of frames is missing, frames are repeated to match the original timing (measured on a 20-second source: 540 frames → 600 frames, audio sync kept). A shortfall of 0.5 seconds or less is not filled, and the video ends up shorter by that much. In 0.18.0 sources whose declared rate is far above the average also stay in sync this way (except the case in the table above).
+- **Ordinary VFR**: when more than 0.5 seconds' worth of frames is missing, frames are repeated to match the original timing (measured on a 20-second source: 540 frames → 600 frames, audio sync kept). A shortfall of 0.5 seconds or less is not filled, and the video ends up shorter by that much. Sources whose declared rate is far above the average also stay in sync this way. For an extreme declared rate above 151.2 fps, kukkiri uses a rate estimated from how densely the frames are actually spaced (0.18.1 and later). A rate that is too high for the average is halved, so some frames in dense passages can be dropped and motion there can look coarser (confirmed from the source and by running the frame rate calculation).
 - **Wrong declared frame rate**: if the frames are evenly spaced, the rate is corrected to match their actual spacing.
 - **Text subtitles**: `subrip`, `ass`, `webvtt`, `mov_text` and the like are kept in an mp4 output as `mov_text` (0.17.0 and later). Subtitles are not kept when only a section is processed with `--start` / `--duration`.
 - **Color space and range**: converted to limited-range BT.709 according to the input's tags (measured with an HD source tagged BT.601 and a full-range source). The output carries no color tags.
@@ -387,7 +386,7 @@ Each file is shown like this.
 ```
 Checking 1 file(s) / Target=all / Level=quick
 jasna spec version: 0.13.1
-kukkiri spec version: 0.18.0
+kukkiri spec version: 0.19.8
 
 === sample.mp4 ===
   Metadata: mp4 / h264 / 1921x1080 / yuv420p / 29.97fps / 0:12:34 / audio: aac
@@ -447,7 +446,7 @@ Note that repair commands that copy all streams with `-map 0` also use `-map -0:
 - It does not validate the resolution / aspect ratio of VR material (VR180/VR360/TAB) (lada-ex has no such validation logic either).
 - Beyond showing the codec name, audio is only checked at `standard` and above for packets that have neither PTS nor DTS (jasna drops those). Container-incompatible audio is re-encoded to AAC by jasna automatically, so no pre-check is needed.
 - The judgment criteria are based on the requirements of lada-ex / jasna / kukkiri at the time of investigation. When the tools' specs change, the constants at the top of the script need review (for jasna, the version-keyed `$JasnaSpecs` table; for kukkiri, `$KukkiriSpec`).
-- kukkiri has a single set of criteria, for 0.18.0. Running out of GPU memory (4K, 8K, VR, kiyo-ltx), files skipped because no mosaic is found, the section cut made for `--start` / `--duration`, and kiyo-ltx halving the frame rate of sources above 30 fps depend on the GPU or the options and are not checked.
+- kukkiri has a single set of criteria, for 0.19.8. Running out of GPU memory (4K, 8K, VR, kiyo-ltx), files skipped because no mosaic is found, the section cut made for `--start` / `--duration`, and kiyo-ltx halving the frame rate of sources above 30 fps depend on the GPU or the options and are not checked.
 - `-JasnaVersion` only offers the versions that have been investigated (0.7.2 / 0.8.1 / 0.9.1 / 0.10.0 / 0.11.1 / 0.12.1 / 0.12.2 / 0.12.4 / 0.13.0 / 0.13.1). For other versions, pick whichever behaves most closely (0.9.1 for any 0.9.x, 0.10.0 for 0.10.x, 0.11.1 for 0.11.x, 0.12.2 for 0.12.2 and 0.12.3, 0.12.4 for any later 0.12.x, 0.13.1 for any later 0.13.x).
 
 ---

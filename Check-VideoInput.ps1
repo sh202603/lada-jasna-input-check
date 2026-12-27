@@ -60,7 +60,7 @@
 #             ffmpeg 既定のまま mkv に remux すると全ストリームが 1 フレーム遅れてこの条件に当たる)
 #     共通    : 未知の color_space タグは BT.709 に読み替えられる (例外にはならず色がずれる。0.13.1 は上記)。
 #             duration がストリームにもコンテナにも無いとメタデータ読み取りで KeyError (0.12.3 以前)
-#   kukkiri : 0.18.0 (ソース調査。0.15.5 から扱いの変わっていない項目は 0.15.4 で実測)。
+#   kukkiri : 0.19.8 (ソース調査。0.15.5 から扱いの変わっていない項目は 0.15.4 で実測)。
 #             入力を拒否することはほぼ無く、GPU デコーダが直接読めない入力 (mp4/mov 以外のコンテナ、
 #             h264/hevc の 8bit 4:2:0 (hevc は 10bit も可) 以外の映像、aac/mp3/ac3/eac3 以外の音声) は
 #             処理前に自動で remux / 再エンコードされる。出力は常に 8bit 4:2:0 の mp4 で、映像は 0 秒から
@@ -109,7 +109,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ツールのバージョン。リリースごとに更新する (README.md / README.en.md のバージョン行も同時に更新すること)
-$ToolVersion = "2.1.0"
+$ToolVersion = "2.1.1"
 
 # -Target を対象ツールの一覧に展開する。以降の分岐は $Target ではなくこの一覧で行う
 $Targets = switch ($Target) {
@@ -221,7 +221,6 @@ $Strings = @{
     kukkiri_stream_video   = '2 本目以降の映像 {0} 本'
     kukkiri_max_side       = '長辺が 4096 px を超える ({0}x{1})。--vr を付けない限り、kukkiri は長辺 4096 px に縮小して出力する'
     kukkiri_video_delay    = '映像がコンテナの開始より {0:0.###}s 遅れて始まる。kukkiri は映像を 0 秒から打ち直し、音声はコンテナの開始を基準に置くため、出力では映像が音声より約 {1} ms 早まる'
-    kukkiri_fps_restamp    = 'r_frame_rate={0:0.###} が極端に高く、フレームの間隔が不均一 (平均 {1:0.###} fps)。kukkiri はフレームの複製で時刻を合わせられず、平均に近いフレームレートで打ち直すため、動きのタイミングが均され音声とずれうる'
     kukkiri_interlace      = 'インターレース素材 (field_order={0})。kukkiri はデインターレースを行わず、櫛状ノイズがプログレッシブの映像として焼き込まれる。検出精度も落ちる'
     kukkiri_odd_dims       = '幅または高さが奇数 ({0}x{1})。kukkiri の出力は偶数の解像度になり、画素の縦横比で表示サイズを合わせる (実測: 641x361 → 642x362)'
     kukkiri_ext_folder     = '拡張子 {0} は kukkiri のフォルダ走査対象 ({1}) 外。ファイルを個別に指定すれば処理できる'
@@ -440,7 +439,6 @@ $Strings = @{
     kukkiri_stream_video   = '{0} extra video stream(s)'
     kukkiri_max_side       = 'The longer side exceeds 4096 px ({0}x{1}). Unless --vr is given, kukkiri downscales the output to 4096 px on the longer side'
     kukkiri_video_delay    = 'The video starts {0:0.###}s after the container start. kukkiri restamps the video from 0s and places the audio relative to the container start, so in the output the video runs about {1} ms ahead of the audio'
-    kukkiri_fps_restamp    = 'r_frame_rate={0:0.###} is extremely high and the frames are unevenly spaced (average {1:0.###} fps). kukkiri cannot repeat frames to match the timing and restamps at about the average, which evens out the motion timing and can drift from the audio'
     kukkiri_interlace      = 'Interlaced source (field_order={0}). kukkiri does not deinterlace, so combing is baked into a progressive output, and detection accuracy drops'
     kukkiri_odd_dims       = 'Odd width or height ({0}x{1}). kukkiri''s output gets even dimensions, with the pixel aspect ratio adjusted to keep the display size (measured: 641x361 → 642x362)'
     kukkiri_ext_folder     = 'Extension {0} is outside kukkiri''s folder-scan list ({1}). Passing the file individually still works'
@@ -779,11 +777,11 @@ $SegH264Profiles = @("baseline", "constrained baseline", "main", "high")        
 # 0.13.1 がハードウェアデコードで読める pix_fmt (probe.py の NATIVE_420_FORMATS)
 $JasnaNativePixFmts = @("yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le")
 
-# --- kukkiri の仕様 (0.18.0。ソース調査。0.15.5 から変わっていない項目は 0.15.4 で実測) ---
+# --- kukkiri の仕様 (0.19.8。ソース調査。0.15.5 から変わっていない項目は 0.15.4 で実測) ---
 # バージョン切り替えは設けていない (アプリ内更新で旧版が残りにくい)。差分が出たら jasna と同じく
 # バージョン別テーブルにし、判定本体に分岐を散らさないこと
 $KukkiriSpec = @{
-  Version       = "0.18.0"
+  Version       = "0.19.8"
   # GPU デコーダ (PyNvVideoCodec) が直接読めるコンテナ。ffprobe の format_name の要素で判定する
   # (video_io_gpu.py の GPU_READABLE_CONTAINERS)。これ以外は処理前に MP4 へ remux される
   Containers    = @("mp4", "mov")
@@ -801,9 +799,6 @@ $KukkiriSpec = @{
   TextSubtitles = @("subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text")
   # 先頭の何パケットで非表示フレームを数えるか (video_io_gpu.py の LEAD_PACKETS)。2 つ以上で再エンコードになる
   LeadPackets   = 300
-  # フレーム複製による時刻の補正 (video_io.py の frame_repeats) を諦める条件。宣言フレームレートがこの値
-  # (STANDARD_FPS の最大 144 x 1.05) を超え、かつ補正後のフレーム数が元の 2 倍を超えるとき
-  RepeatMaxFps  = 151.2
 }
 
 # --- 検査結果オブジェクト ---
@@ -817,7 +812,6 @@ function New-CheckResult([System.IO.FileInfo]$File) {
     Findings = [System.Collections.Generic.List[object]]::new()  # Severity/Scope/Message/FixKey
     Failed   = $false   # ffprobe 自体が失敗 (メタデータ無し)
     ColorGuess = "bt709"       # タグなしのとき jasna が使う色行列 (bt709 / bt601)。color_tag の修復コマンドで使う
-    KukkiriReencode = $false   # kukkiri が処理前に映像を再エンコードするか (CFR 化されるため打ち直しの判定が不要になる)
   }
 }
 
@@ -1186,7 +1180,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
 
   # --- standard: 全パケット PTS/DTS スキャン ---
   if ($Level -in @("standard", "full") -and -not $r.Failed) {
-    Invoke-PacketScan $r $p $tbVal $duration $avgFps $fps
+    Invoke-PacketScan $r $p $tbVal $duration $avgFps
   }
 
   # --- standard: 音声パケットのタイムスタンプ検査 (jasna 対象時のみ) ---
@@ -1204,7 +1198,7 @@ function Test-VideoFile([System.IO.FileInfo]$File) {
 }
 
 # =====================================================================
-# kukkiri 固有の判定 (0.18.0)
+# kukkiri 固有の判定 (0.19.8)
 # =====================================================================
 # kukkiri は入力をほぼ拒否しない。GPU デコーダが直接読めない入力は gpu_readable_source が一時フォルダへ
 # 自動変換し、PTS 無し・duration 無し・負 PTS の素材もそのまま通る (0.15.4 で実測)。途中 GOP カットの
@@ -1243,7 +1237,6 @@ function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [stri
                                "-show_entries", "packet=flags", $File.FullName)
     if ($lp.Ok -and $lp.Json.packets) { $lead = @($lp.Json.packets | Where-Object { "$($_.flags)".Contains("D") }).Count }
   }
-  $Result.KukkiriReencode = $fieldCoded -or -not $videoOk -or $lead -gt 1
   # 再エンコード先は H.264 (NVENC QP16 / 失敗時 libx264)。長辺が上限を超えるときだけ HEVC
   $encTo = if ([math]::Max($Width, $Height) -gt $spec.MaxSide) { "HEVC" } else { "H.264" }
   if ($fieldCoded) {
@@ -1310,7 +1303,7 @@ function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [stri
     }
   }
   # VFR。フレーム不足が 0.5 秒分を超えるとフレームの複製で補われ、同期は保たれる (frame_repeats。実測) ため
-  # 警告しない。複製で補えない例外だけは全パケットの時刻が要るため Invoke-PacketScan で判定する
+  # 警告しない。宣言フレームレートが極端に高い素材も 0.18.1 以降は実際の密度から推定して補正される
 
   # インターレース。デインターレース機能が無く、出力はプログレッシブとして符号化される (実測)
   if ($FieldOrder -and $FieldOrder -notin @("progressive", "unknown")) {
@@ -1328,7 +1321,7 @@ function Test-KukkiriInput($Result, $File, $ProbeJson, $VStream, $AStream, [stri
 }
 
 # --- 全パケット PTS/DTS スキャン (standard / full) ---
-function Invoke-PacketScan($Result, [string]$FilePath, $TimeBaseValue, [double]$Duration = 0, $AvgFps = $null, $Fps = $null) {
+function Invoke-PacketScan($Result, [string]$FilePath, $TimeBaseValue, [double]$Duration = 0, $AvgFps = $null) {
   $ErrorActionPreference = "Continue"  # PS5.1: stderr リダイレクトでの NativeCommandError 停止を防ぐ
   $lines = & $FFprobe -v error -select_streams v:0 -show_entries packet=pts,dts -of csv=p=0 $FilePath 2>$null
   if ($LASTEXITCODE -ne 0 -or -not $lines) {
@@ -1398,27 +1391,6 @@ function Invoke-PacketScan($Result, [string]$FilePath, $TimeBaseValue, [double]$
       }
       if ($gapCount -gt 0) {
         Add-Finding $Result "WARN" "lada" ((T 'pktscan_gap') -f $gapCount, ($maxGap * $TimeBaseValue)) "vfr"
-      }
-    }
-  }
-
-  # kukkiri: 宣言フレームレートが極端に高い VFR だけは複製で補えず、平均フレームレートで打ち直される
-  # (remaster.py の stream_rate)。フレーム間隔が均一なら (_cadence_fps) 宣言値の誤りが直るだけなので対象外。
-  # 処理前に再エンコードされる入力は CFR 化されるため該当しない
-  if ("kukkiri" -in $Targets -and -not $Result.KukkiriReencode -and $TimeBaseValue -and $Fps -and
-      $Fps -gt $KukkiriSpec.RepeatMaxFps -and $ptsSeen.Count -ge 2) {
-    $times = [long[]]@($ptsSeen)
-    [Array]::Sort($times)
-    $span = ($times[-1] - $times[0]) * $TimeBaseValue
-    if ($span * $Fps + 1 -gt 2 * $ptsList.Count) {
-      $rate = ($times.Count - 1) / $span
-      $off = 0.0
-      for ($i = 0; $i -lt $times.Count; $i++) {
-        $d = [math]::Abs(($times[$i] - $times[0]) * $TimeBaseValue - $i / $rate)
-        if ($d -gt $off) { $off = $d }
-      }
-      if ($off -gt [math]::Max(0.1, 2 / $rate)) {
-        Add-KukkiriFinding $Result "WARN" ((T 'kukkiri_fps_restamp') -f $Fps, $rate) "vfr"
       }
     }
   }
